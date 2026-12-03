@@ -5,18 +5,21 @@
 #   scout_boot.sh radio  start radio_link (ESP-NOW): asks the operator "Start exploring the area now?"
 #   scout_boot.sh web    start the map/depth test server (only useful when the Jetson has a network)
 #   scout_boot.sh stop-<vlm|stack|radio|web>
-# SAFETY: nothing here unlocks the motors. stack.sh always starts with motors_enabled:=false and
-# enable_motion:=false; unlocking needs a separate, deliberate step by the operator on the robot.
+# SAFETY: motors stay locked unless ARM_MOTORS=true in /etc/default/scout-robot. Even armed, they move only
+# while the operator has released motion on the website; STOP or a lost radio link locks them again.
 # Settings: /etc/default/scout-robot (optional), e.g.
 #   STAGE1_ARGS="delete_db:=false"   (default: keep the saved map; delete_db:=true starts a fresh map each boot)
 #   VLM_MODEL=kd                      (kd = distilled SmolVLM-256M, smol500 = SmolVLM-500M)
 #   RADIO_ARGS=""                     (extra radio_link ros args)
+#   ARM_MOTORS=false                  true = arm the motors: they then move only after the operator's yes to
+#                                     "Start exploring" / "Continue"; STOP or a lost radio link locks them again
 set -u
 [ -f /etc/default/scout-robot ] && . /etc/default/scout-robot
 HERE=$(cd "$(dirname "$0")/.." && pwd)                 # .../capstone_slam/debug
 STAGE1_ARGS=${STAGE1_ARGS:-delete_db:=false}
 VLM_MODEL=${VLM_MODEL:-kd}
 RADIO_ARGS=${RADIO_ARGS:-}
+ARM_MOTORS=${ARM_MOTORS:-false}
 XML=cyclonedds_localhost.xml
 log() { echo "$(date '+%F %T') scout_boot: $*"; }
 
@@ -55,8 +58,8 @@ stop-vlm)
 stack)
   wait_docker || exit 1
   container_up scout_auto || { log "scout_auto will not start"; exit 1; }
-  log "starting the locked stack (STAGE1_ARGS=$STAGE1_ARGS)"
-  docker exec -e CYCLONEDDS_URI=file:///workspace/debug/$XML -e STAGE1_ARGS="$STAGE1_ARGS" scout_auto \
+  log "starting the stack (ARM_MOTORS=$ARM_MOTORS, STAGE1_ARGS=$STAGE1_ARGS)"
+  docker exec -e CYCLONEDDS_URI=file:///workspace/debug/$XML -e STAGE1_ARGS="$STAGE1_ARGS" -e ARM_MOTORS="$ARM_MOTORS" scout_auto \
     bash /workspace/debug/stack.sh up agent
   rc=$?; [ $rc -eq 1 ] && docker exec scout_auto pgrep -f "ros2 launch" >/dev/null && rc=0   # already running
   exit $rc;;

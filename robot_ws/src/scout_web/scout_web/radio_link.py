@@ -28,9 +28,14 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
     M <H|A>    mode: H = human monitoring (always allowed), A = autonomous (a motion command: refused while locked)
     Z RESET    start a new, empty map (/rtabmap/reset); the old database file is copied first (rtabmap.db.pre_reset_*)
 
-EXPLORE: "yes" only sets the latched /explore/approved flag (goal_mux then accepts frontier-explore goals).
-It never touches either motor lock: while they are on, no explore goal can move the robot.
-STOP (X) also withdraws the explore approval.
+    H          operator heartbeat (the site sends it every few seconds while connected)
+
+EXPLORE + OPERATOR RELEASE: "yes" (E Y, also sent for "continue") sets /explore/approved and RELEASES
+motion: /motion/release True, re-published at 2 Hz. STOP (X) or "not yet" (E N) sets it False at once.
+The release also drops by itself when nothing has been heard from the operator for operator_timeout_s
+(radio out of range, page closed), so a lost link always means locked.
+base_controller and cmd_vel_gate obey the release only when they were started ARMED (motors_enabled:=true /
+enable_motion:=true with require_release:=true). Started locked (the default), the release changes nothing.
 
 MOTION RULE: identical to the web console (scout_web.command_filter.MotionGuard). This node never
 publishes /cmd_vel or action goals; motion text is refused while either lock is on.
@@ -91,6 +96,7 @@ class RadioLink(Node):
         p('explore_reask_s', 0.0, ro)          # after "not yet": ask again after this long (0 = only on request)
         p('web_port', 8080, ro)                # web_console port probed for the N (network) status token
         p('rtabmap_db', '/root/.ros/rtabmap.db', ro)   # copied before a map reset
+        p('operator_timeout_s', 8.0, ro)       # release drops when the operator has been silent this long
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
         self.guard = MotionGuard(bool(g('allow_motion_commands')))
@@ -120,6 +126,10 @@ class RadioLink(Node):
         self.trigger_pub = self.create_publisher(Empty, '/vlm/trigger', 10)
         self.reset_cli = self.create_client(EmptySrv, '/rtabmap/reset')
         self.last_reset = 0.0
+        self.released = False
+        self.op_seen = 0.0
+        self.release_pub = self.create_publisher(Bool, '/motion/release', 10)
+        self.create_timer(0.5, self.publish_release)
         self.explore_pub = self.create_publisher(Bool, '/explore/approved', LATCHED)
         self.explore_state_pub = self.create_publisher(String, '/explore/state', LATCHED)
         self._set_explore(self.explore, log=False)
@@ -157,7 +167,28 @@ class RadioLink(Node):
         self.send_text('A', f'{(m.level or "I")[0]} {m.message or m.class_label}')
 
     def _locked(self):
-        return bool(self.guard.lock_reasons(self.gate, self.motors, time.monotonic() - self.motors_t))
+        """The real motor lock (status L): gate not forwarding or base motors not enabled."""
+        return not (self.gate == 'FORWARDING' and self.motors is True and time.monotonic() - self.motors_t <= 3.0)
+
+    # ---------------------------------------------------------- operator release
+    def release_ok(self) -> bool:
+        return self.released and time.monotonic() - self.op_seen <= float(self.g('operator_timeout_s'))
+
+    def publish_release(self):
+        ok = self.release_ok()
+        if self.released and not ok:
+            self.released = False
+            self.get_logger().warn('operator silent: motion release dropped (locked)')
+            self.send_text('A', 'W Lost contact with the operator: motors locked. Say "continue" to go on.')
+            if self.explore == 'Y':
+                self._set_explore('N')
+        self.release_pub.publish(Bool(data=ok))
+
+    def set_release(self, on: bool, why: str):
+        if on != self.released:
+            self.get_logger().warn(f'motion {"RELEASED" if on else "LOCKED"} by the operator ({why})')
+        self.released = on
+        self.release_pub.publish(Bool(data=self.release_ok()))
 
     # ---------------------------------------------------------- explore question + network
     def _ready_parts(self):
@@ -205,12 +236,11 @@ class RadioLink(Node):
         a = arg.strip().upper()[:1]
         if a == 'Y':
             self._set_explore('Y')
+            self.set_release(True, 'start/continue')
             self.send('K ok explore')
-            locked = self._locked()
-            self.send_text('R', 'Exploring approved. ' + (
-                'The motors are locked, so Scout stays still until they are unlocked on the robot.' if locked
-                else 'Scout will explore when exploration goals arrive.'))
+            self.create_timer_once(1.5, self._report_release)
         elif a == 'N':
+            self.set_release(False, 'not yet')
             self._set_explore('N')
             self.send('K ok not yet')
             self.send_text('R', 'OK, Scout will wait. Press "Start exploring" when you are ready.')
@@ -222,6 +252,22 @@ class RadioLink(Node):
             else:
                 self._set_explore('W')
                 self._ask_explore()
+
+    def create_timer_once(self, sec, fn):
+        holder = []
+
+        def cb():
+            holder[0].cancel()
+            fn()
+        holder.append(self.create_timer(sec, cb))
+
+    def _report_release(self):
+        if self._locked():
+            self.send_text('R', 'Exploring approved, but the motors are still locked on the robot (not armed), '
+                                'so Scout stays still.')
+        else:
+            self.send_text('R', 'Motors released: Scout may move. Press STOP or say "stop" to lock them.')
+        self.send_status()
 
     @staticmethod
     def _ipv4_addrs():
@@ -279,7 +325,11 @@ class RadioLink(Node):
                 return
             body = body[len(pin) + 1:]
         cmd, _, arg = body.partition(' ')
+        self.op_seen = time.monotonic()
+        if cmd == 'H':
+            return
         if cmd == 'X':
+            self.set_release(False, 'STOP')          # first: STOP always wins
             self.query_pub.publish(String(data='stop'))
             self.send('K ok stop')
             if self.explore == 'Y':
@@ -332,6 +382,10 @@ class RadioLink(Node):
             text = clean_text(arg)
             if not text:
                 return
+            if text.lower().startswith(('stop', 'halt', 'freeze', 'abort')):
+                self.set_release(False, 'stop said')
+                if self.explore == 'Y':
+                    self._set_explore('N')
             kind, moves = self.guard.classify(text)
             if moves:
                 reasons = self.guard.lock_reasons(self.gate, self.motors, time.monotonic() - self.motors_t)

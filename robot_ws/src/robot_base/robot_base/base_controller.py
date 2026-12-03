@@ -12,6 +12,9 @@
   While false, every command sent to the ESP32 is forced to v,0.000,0.000.
   Encoders are still read and /wheel/odom is still published.
   To unlock you must restart the node with motors_enabled:=true.
+- OPERATOR RELEASE (require_release:=true): motors_enabled:=true only ARMS the wheels; they
+  turn only while /motion/release is True and fresh (radio_link: yes to "Start exploring" /
+  "Continue" = True, STOP = False, silent for release_timeout = locked).
 """
 import math
 import time
@@ -63,7 +66,15 @@ class BaseController(Node):
             'motors_enabled', False,
             ParameterDescriptor(read_only=True,
                                 description='false = always send v,0,0 to the ESP32'))
-        self.motors_enabled = bool(self.get_parameter('motors_enabled').value)
+        self.armed = bool(self.get_parameter('motors_enabled').value)
+        ro = ParameterDescriptor(read_only=True)
+        self.declare_parameter('require_release', False, ro)
+        self.declare_parameter('release_topic', '/motion/release', ro)
+        self.declare_parameter('release_timeout', 1.5, ro)
+        self.require_release = bool(self.get_parameter('require_release').value)
+        self.release_timeout = float(self.get_parameter('release_timeout').value)
+        self.release = (False, None)
+        self.was_enabled = False
         self.locked_cmds_ignored = 0
 
         self.wheel_diameter = self.get_parameter('wheel_diameter').value
@@ -102,6 +113,8 @@ class BaseController(Node):
             Twist, self.get_parameter('cmd_vel_topic').value, self.cmd_vel_cb, 10)
         # latched-style status so other nodes / check scripts can see the lock state
         self.lock_pub = self.create_publisher(Bool, 'base_controller/motors_enabled', 1)
+        if self.require_release:
+            self.create_subscription(Bool, self.get_parameter('release_topic').value, self.on_release, 10)
 
         self.create_timer(0.01, self.read_serial)    # 100 Hz drain of the UART buffer
         self.create_timer(0.1, self.resend_cmd)      # 10 Hz command refresh
@@ -111,12 +124,37 @@ class BaseController(Node):
         self.get_logger().info(
             f'base_controller: port={self.port} m_per_tick={self.m_per_tick:.3e} '
             f'track={self.track} publish_tf={self.publish_tf} (left side from LR encoder only)')
-        if self.motors_enabled:
+        if self.armed and self.require_release:
+            self.get_logger().warn('MOTORS ARMED: the wheels turn only while the operator has released '
+                                   'motion (/motion/release); STOP locks them again')
+        elif self.armed:
             self.get_logger().warn('MOTORS ENABLED: /cmd_vel WILL move the wheels')
         else:
             self.get_logger().warn(
                 'MOTOR LOCK ON (motors_enabled=false): only v,0.000,0.000 is sent; '
                 'encoders and /wheel/odom keep working')
+
+    @property
+    def motors_enabled(self):
+        if not self.armed:
+            return False
+        if not self.require_release:
+            return True
+        val, ts = self.release
+        return bool(val) and ts is not None and time.monotonic() - ts <= self.release_timeout
+
+    def on_release(self, msg):
+        self.release = (bool(msg.data), time.monotonic())
+        self._check_release()
+
+    def _check_release(self):
+        en = self.motors_enabled
+        if en != self.was_enabled:
+            self.was_enabled = en
+            self.get_logger().warn('operator RELEASED the motors' if en else 'MOTORS LOCKED (operator stop or release lost)')
+            if not en:
+                self.send_cmd(0.0, 0.0)
+            self.lock_pub.publish(Bool(data=en))
 
     def publish_lock_state(self):
         self.lock_pub.publish(Bool(data=self.motors_enabled))
@@ -208,6 +246,8 @@ class BaseController(Node):
         self.send_cmd(left, right)
 
     def resend_cmd(self):
+        if self.require_release:
+            self._check_release()
         age = time.monotonic() - self.last_cmd_time
         if age < self.cmd_timeout:
             self.send_cmd(self.cmd_left, self.cmd_right)

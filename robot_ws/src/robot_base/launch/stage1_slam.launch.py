@@ -116,7 +116,7 @@ def launch_setup(context):
         robot_description = f.read()
 
     acts = [LogInfo(msg=f'Stage 1 SLAM  ekf={use_ekf} rtabmap={use_rtabmap}  color 640x480@{cam_fps}  '
-                        f'depth 640x480@{depth_fps}  MOTORS {"ENABLED" if motors_enabled else "LOCKED"}')]
+                        f'depth 640x480@{depth_fps}  MOTORS {("ARMED (operator release)" if _true(context, "require_release") else "ENABLED") if motors_enabled else "LOCKED"}')]
 
     # 1. base controller -- script: ros2 run robot_base base_controller -p serial_port:=...
     acts.append(Node(
@@ -125,6 +125,7 @@ def launch_setup(context):
             'serial_port': _arg(context, 'serial_port'),
             'track_width': float(_arg(context, 'track_width')),
             'motors_enabled': motors_enabled,
+            'require_release': _true(context, 'require_release'),
             'publish_tf': not use_ekf,          # only one owner of odom->base_footprint (VO in handheld)
         }]))
 
@@ -212,6 +213,9 @@ def generate_launch_description():
         DeclareLaunchArgument('track_width', default_value='0.32'),
         DeclareLaunchArgument('motors_enabled', default_value='false',
                               description='MOTOR LOCK: false = only v,0,0 is ever sent'),
+        DeclareLaunchArgument('require_release', default_value='true',
+                              description='true = even when motors_enabled, the wheels turn only while the operator '
+                                          'has released motion (/motion/release from radio_link)'),
         DeclareLaunchArgument('cam_fps', default_value='15'),
         DeclareLaunchArgument('depth_fps', default_value='30'),
         DeclareLaunchArgument('check_running', default_value='true'),

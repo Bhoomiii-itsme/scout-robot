@@ -164,7 +164,7 @@ function sendCommand(text) {
   if (/^(stop|halt|freeze|abort)\b/i.test(text)) return sendStop();
   const yn = yesNo(text);
   if (yn && !$('askCard').hidden) { $('cmdText').value = ''; return answerExplore(yn === 'yes'); }   // spoken/typed answer to the question
-  if (/^(please )?(start|begin) (exploring|exploration|to explore)\b|^explore( the area)?( now)?$/i.test(text)) { $('cmdText').value = ''; return answerExplore(true); }
+  if (/^(please )?(start|begin) (exploring|exploration|to explore)\b|^explore( the area)?( now)?$|^(continue|resume|go on|carry on|keep going)\b/i.test(text)) { $('cmdText').value = ''; return answerExplore(true); }
   pendingMsg = addMsg('chat', 'me', text + ' · sending…');
   pendingMsg.dataset.text = text;
   enqueue('Q ' + text);
@@ -219,7 +219,8 @@ const pill = (cls, t) => `<span class="pill ${cls}">${esc(t)}</span>`;
 function renderStatus() {
   const s = S.status; if (!s) return;
   const lb = $('lockBadge');
-  lb.textContent = s.locked ? 'MOTORS LOCKED' : 'MOTION ENABLED'; lb.className = 'badge' + (s.locked ? '' : ' warn');
+  lb.textContent = s.locked ? 'MOTORS LOCKED' : 'MOTORS RELEASED'; lb.className = 'badge' + (s.locked ? '' : ' warn');
+  lb.title = s.locked ? 'Scout cannot drive' : 'Scout may drive. Press STOP or say "stop" to lock the motors.';
   const sb = $('safetyBadge');
   sb.textContent = 'SAFETY ' + (s.safety || '?'); sb.className = 'badge ' + (s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? '' : 'warn');
   $('modeBadge').textContent = s.mode || 'MODE ?';
@@ -232,11 +233,11 @@ function renderStatus() {
     ['Pose', p ? `x ${p[0].toFixed(2)} m, y ${p[1].toFixed(2)} m, ${p[2].toFixed(0)}° <span class="muted">(odom)</span>` : '<span class="muted">unknown</span>'],
     ['Speed', s.v !== undefined ? `${s.v.toFixed(2)} m/s` : '—'],
     ['Motion gate', pill(s.gate === 'FORWARDING' ? 'warn' : s.gate === 'UNKNOWN' ? 'off' : 'bad', s.gate || '?')],
-    ['Motion', s.locked ? pill('bad', 'locked: motion commands refused') : pill('warn', 'unlocked')],
+    ['Motors', s.locked ? pill('bad', 'locked: Scout cannot drive') : pill('warn', 'released: Scout may drive (STOP locks)')],
     ['Safety', pill(s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? 'bad' : 'off', s.safety || '?')],
     ['Mode', esc(s.mode || '?')],
     ['Exploring', pill(s.explore === 'APPROVED' ? (s.locked ? 'warn' : 'ok') : 'off',
-      { APPROVED: s.locked ? 'approved (motors locked: no motion)' : 'approved', WAITING: 'waiting for your answer',
+      { APPROVED: s.locked ? 'approved (motors locked on the robot)' : 'approved, motors released', WAITING: 'waiting for your answer',
         NOT_YET: 'not yet', NOT_READY: 'robot starting up' }[s.explore] || '?')],
     ['Map server', s.net && s.net.length ? esc(s.net.join(', ')) : '<span class="muted">none (no network)</span>'],
   ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
@@ -256,7 +257,7 @@ setInterval(renderLink, 1000);
 const ASK = { spokenAt: 0, listening: false };
 function yesNo(t) {
   t = t.toLowerCase().replace(/[^a-z ]/g, ' ').trim();
-  if (/^(yes|yeah|yep|yup|sure|ok|okay|go|go ahead|start|start exploring|do it|affirmative)\b/.test(t)) return 'yes';
+  if (/^(yes|yeah|yep|yup|sure|ok|okay|go|go ahead|start|start exploring|do it|affirmative|continue|resume)\b/.test(t)) return 'yes';
   if (/^(no|nope|not yet|wait|later|don t|do not|negative|cancel)\b/.test(t)) return 'no';
   return null;
 }
@@ -265,7 +266,7 @@ function askShow(text) {
   const first = $('askCard').hidden;
   $('askCard').hidden = false;
   const s = S.status || {};
-  $('askLock').textContent = s.locked === false ? '' : 'Motors are locked: "Start" lets Scout explore once they are unlocked on the robot. It does not unlock them.';
+  $('askLock').textContent = s.locked === false ? '' : '"Start" releases the motors so Scout can drive (only if the robot is armed). STOP, or saying "stop", locks them again.';
   if (first) { addMsg('chat', 'bot', $('askText').textContent); if (document.hidden) document.title = '❓ Scout is asking'; }
   if ($('askSpeak').checked && 'speechSynthesis' in window && Date.now() - ASK.spokenAt > 60000) {
     ASK.spokenAt = Date.now();
@@ -277,7 +278,7 @@ function askHide() { $('askCard').hidden = true; document.title = 'Scout operato
 function answerExplore(yes) {
   if (!R.port) { notice('Connect the radio first: the answer travels over the radio link.'); return; }
   enqueue('E ' + (yes ? 'Y' : 'N'), true);
-  addMsg('chat', 'me', yes ? 'Start exploring' : 'Not yet');
+  addMsg('chat', 'me', yes ? ((S.status || {}).explore === 'NOT_YET' ? 'Continue' : 'Start exploring') : 'Not yet');
   askHide();
 }
 async function askVoice() {
@@ -302,8 +303,9 @@ function renderExplore() {
   if (e === 'WAITING') askShow($('askText').textContent);
   else if (!$('askCard').hidden && e && e !== 'WAITING') askHide();
   $('exploreBtn').hidden = !(e === 'NOT_YET');
+  $('exploreBtn').textContent = 'Continue';
   if (!$('askCard').hidden) $('askLock').textContent = (S.status || {}).locked === false ? ''
-    : 'Motors are locked: "Start" lets Scout explore once they are unlocked on the robot. It does not unlock them.';
+    : '"Start" releases the motors so Scout can drive (only if the robot is armed). STOP, or saying "stop", locks them again.';
 }
 
 /* ------------------------------------------------------------ map + depth view (testing, needs a network to the robot)
@@ -359,6 +361,7 @@ function netFromStatus() {
   viewProbe(!V.base && Date.now() - V.lastProbe > 3000);
 }
 setInterval(() => viewProbe(false), 5000);
+setInterval(() => { if (R.port && R.writer && !R.queue.length) enqueue('H'); }, 3000);   // heartbeat: lost link = locked
 
 /* ------------------------------------------------------------ wiring */
 $('connectBtn').addEventListener('click', connectRadio);
@@ -373,7 +376,8 @@ $('resetMapBtn').addEventListener('click', () => {
   if (!R.port) { notice('Connect the radio first: Reset map is sent over the ESP-NOW link.'); return; }
   $('resetDlg').returnValue = ''; $('resetDlg').showModal();
 });
-$('resetDlg').addEventListener('close', () => { if ($('resetDlg').returnValue === 'ok') sendAction('Z RESET', 'Reset the map'); });
+$('resetYes').addEventListener('click', (e) => { e.preventDefault(); $('resetDlg').close(); sendAction('Z RESET', 'Reset the map'); });
+$('resetNo').addEventListener('click', (e) => { e.preventDefault(); $('resetDlg').close(); });
 $('stopBtn').addEventListener('click', sendStop);
 $('describeBtn').addEventListener('click', () => { enqueue('D'); $('describeBtn').textContent = 'Asked…'; setTimeout(() => { $('describeBtn').textContent = 'Describe now'; }, 3000); });
 $('cmdForm').addEventListener('submit', (e) => { e.preventDefault(); sendCommand($('cmdText').value); });

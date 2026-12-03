@@ -79,6 +79,7 @@ def _launch_setup(context, *args, **kwargs):
             arguments=log_args,
             parameters=[{
                 "motion_enabled": LaunchConfiguration("enable_motion").perform(context).lower() == "true",
+                "require_release": LaunchConfiguration("require_release").perform(context).lower() == "true",
                 "input_topic": "/cmd_vel_nav2",
                 "output_topic": "/cmd_vel",
                 "max_linear": 0.25,
@@ -161,5 +162,8 @@ def generate_launch_description():
                               description="floor-drop / blind-camera / localisation / battery stop"),
         DeclareLaunchArgument("enable_motion", default_value="false",
                               description="SAFETY: false = cmd_vel_gate forwards nothing to /cmd_vel"),
+        DeclareLaunchArgument("require_release", default_value="true",
+                              description="true = even with enable_motion, forward only while the operator has "
+                                          "released motion (/motion/release from radio_link)"),
         OpaqueFunction(function=_launch_setup),
     ])

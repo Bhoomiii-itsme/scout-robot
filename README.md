@@ -29,8 +29,11 @@ RealSense L515 + ESP32 base, RTAB-Map SLAM, Nav2, a safety layer, an agent layer
 
 - **Boot question**: when the stack is up, the robot asks over the radio *"Scout is ready. Start exploring the
   area now?"*. The site shows **Start** / **Not yet** (and reads it aloud; answer by voice with yes/no).
-  "Start" only sets `/explore/approved`, which lets `goal_mux` accept frontier-explore goals. It never unlocks
-  the motors. STOP withdraws it.
+  "Start" (or later "Continue") sets `/explore/approved` and RELEASES motion (`/motion/release`, from radio_link).
+  STOP (button or saying "stop"), "Not yet" or a lost radio link (no heartbeat for 8 s) lock the motors at once.
+  The release only matters when the robot is ARMED: `ARM_MOTORS=true` in `/etc/default/scout-robot` starts
+  base_controller and cmd_vel_gate with `motors_enabled/enable_motion:=true require_release:=true`. Default is
+  `ARM_MOTORS=false`: always locked. Test: `debug/test_release.py` (fake serial port, no wheels).
 - **Map + depth on the site**: shown only when the robot reports a running map server (status token `N`) and
   this browser can actually load it (same Wi-Fi, or the USB link). On a radio-only link the card stays hidden.
   From the GitHub Pages site, Chrome asks once to allow local-network access; for `https://<jetson>:8443`

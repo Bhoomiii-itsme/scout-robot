@@ -51,7 +51,7 @@
     <div class="radiorow">
       <button class="primary" id="connectBtn">Connect radio</button>
       <button class="ghost" id="pingBtn" disabled>Ask status</button>
-      <button class="ghost" id="exploreBtn" hidden title="Tell Scout it may start exploring">Start exploring</button>
+      <button class="primary" id="exploreBtn" hidden title="Tell Scout it may start exploring">Continue</button>
       <a class="ghost" id="mapLink" target="_blank" rel="noopener" hidden>Full map view (testing) ↗</a>
     </div>
     <p class="muted small" id="netInfo"></p>
@@ -143,7 +143,7 @@
     <form method="dialog">
       <h2>Reset the map?</h2>
       <p>Scout forgets the current map and starts a new, empty one. A copy of the old map file is kept on the robot.</p>
-      <menu><button value="cancel" class="ghost">Cancel</button> <button value="ok" class="primary danger">Reset map</button></menu>
+      <menu><button value="cancel" class="ghost" id="resetNo">Cancel</button> <button value="ok" class="primary danger" id="resetYes">Reset map</button></menu>
     </form>
   </dialog>
 

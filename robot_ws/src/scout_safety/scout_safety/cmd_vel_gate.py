@@ -14,6 +14,11 @@ Safety rules
   * input timeout: if /cmd_vel_nav2 goes quiet for input_timeout s, one zero Twist is sent.
   * y / z / roll / pitch are always zeroed (skid-steer).
 
+  * operator release (require_release:=true): even when motion_enabled (armed), nothing is
+    forwarded unless the operator released motion: /motion/release Bool True, refreshed at
+    least every release_timeout s (radio_link publishes it: yes to "Start exploring" / "Continue"
+    = True, STOP = False). A silent or False release = LOCKED, and one zero Twist is sent.
+
 base_controller has its own independent lock (motors_enabled), so BOTH must be enabled
 before a wheel can turn.
 """
@@ -51,9 +56,15 @@ class CmdVelGate(Node):
         self.declare_parameter('input_timeout', 0.5)        # s
         self.declare_parameter('stop_topics', ['/safety/stop'], ro)
         self.declare_parameter('stop_timeout', 1.0)         # s, stale stop source => STOP
+        self.declare_parameter('require_release', False, ro)  # true = also needs the operator's release
+        self.declare_parameter('release_topic', '/motion/release', ro)
+        self.declare_parameter('release_timeout', 1.5, ro)    # s, stale release => locked
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
-        self.enabled = bool(g('motion_enabled'))
+        self.armed = bool(g('motion_enabled'))
+        self.require_release = bool(g('require_release'))
+        self.release_timeout = float(g('release_timeout'))
+        self.release = (False, None)        # (value, time)
         self.max_v = float(g('max_linear'))
         self.max_w = float(g('max_angular'))
         self.input_timeout = float(g('input_timeout'))
@@ -76,15 +87,44 @@ class CmdVelGate(Node):
         self.blocked_count = 0
         self.capped_count = 0
         self.last_state = ''
+        if self.require_release:
+            self.create_subscription(Bool, g('release_topic'), self.on_release, 10)
+        self.was_enabled = False
         self.create_timer(0.1, self.tick)
 
-        if self.enabled:
+        if self.armed and self.require_release:
+            self.get_logger().warn(f'MOTION ARMED: forwarding only while the operator has released motion '
+                                   f'({g("release_topic")}); STOP locks it again')
+        elif self.armed:
             self.get_logger().warn(f'MOTION ENABLED: forwarding {g("input_topic")} -> {g("output_topic")} '
                                    f'(cap {self.max_v} m/s, {self.max_w} rad/s)')
         else:
             self.get_logger().warn('MOTION LOCKED (motion_enabled=false): nothing is forwarded to '
                                    f'{g("output_topic")}')
         self.publish_state()
+
+    @property
+    def enabled(self):
+        if not self.armed:
+            return False
+        if not self.require_release:
+            return True
+        val, ts = self.release
+        return bool(val) and ts is not None and time.monotonic() - ts <= self.release_timeout
+
+    def on_release(self, msg):
+        self.release = (bool(msg.data), time.monotonic())
+        self._check_release()
+
+    def _check_release(self):
+        en = self.enabled
+        if en != self.was_enabled:
+            self.was_enabled = en
+            self.get_logger().warn('operator RELEASED motion' if en else 'motion LOCKED (operator stop or release lost)')
+            if not en:
+                self.zero_sent = False
+                self.send_zero()
+            self.publish_state()
 
     # ---------------------------------------------------------------- stop inputs
     def on_stop(self, topic, msg):
@@ -128,11 +168,12 @@ class CmdVelGate(Node):
         self.zero_sent = False
 
     def send_zero(self):
-        if self.enabled and not self.zero_sent:
+        if self.armed and not self.zero_sent:
             self.pub.publish(Twist())
             self.zero_sent = True
 
     def tick(self):
+        self._check_release()
         if self.last_in is not None and time.monotonic() - self.last_in > self.input_timeout:
             self.send_zero()
         if self.stopped_reason():

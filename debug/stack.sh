@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# CONTAINER: bring the no-motion stack up / down for inspection. Both motion locks stay ON.
+# CONTAINER: bring the stack up / down. Both motion locks stay ON unless ARM_MOTORS=true.
+# ARM_MOTORS=true arms base_controller and cmd_vel_gate WITH require_release:=true: the wheels then turn
+# only while the operator has released motion on the website (yes to "Start exploring" / "Continue");
+# STOP, "not yet" or a lost radio link lock them again.
 #   bash /workspace/debug/stack.sh up [nav2|agent]   |   bash /workspace/debug/stack.sh down
 source /workspace/robot_ws/install/setup.bash
+ARM=false; [ "${ARM_MOTORS:-false}" = true ] && ARM=true
 D=/workspace/logs/stack; mkdir -p $D
 case "$1" in
 up)
   [ -n "$(pgrep -f 'ros2 launch')" ] && { echo "already running:"; pgrep -af 'ros2 launch'; exit 1; }
-  setsid ros2 launch robot_base stage1_slam.launch.py motors_enabled:=false $STAGE1_ARGS > $D/stage1.log 2>&1 & echo $! > $D/stage1.pid
+  setsid ros2 launch robot_base stage1_slam.launch.py motors_enabled:=$ARM require_release:=true $STAGE1_ARGS > $D/stage1.log 2>&1 & echo $! > $D/stage1.pid
   sleep 45
-  setsid ros2 launch nav2_scout nav2_scout.launch.py mode:=odom enable_motion:=false > $D/nav2.log 2>&1 & echo $! > $D/nav2.pid
+  setsid ros2 launch nav2_scout nav2_scout.launch.py mode:=odom enable_motion:=$ARM require_release:=true > $D/nav2.log 2>&1 & echo $! > $D/nav2.pid
   if [ "$2" = agent ]; then sleep 30
     setsid ros2 launch agent_nodes agent_system.launch.py map_frame:=odom > $D/agent.log 2>&1 & echo $! > $D/agent.pid; fi
   echo up;;

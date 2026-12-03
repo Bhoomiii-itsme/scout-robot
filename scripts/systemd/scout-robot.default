@@ -5,3 +5,7 @@ STAGE1_ARGS="delete_db:=false"
 VLM_MODEL=kd
 # extra radio_link ros args, e.g. "-p explore_reask_s:=600.0"
 RADIO_ARGS=""
+# Motors. false = always locked (default). true = ARMED: the wheels move only after the operator says yes to
+# "Start exploring" (or "Continue") on the website; STOP, "not yet" or a lost radio link locks them again.
+# Put the robot on stands for the first test.
+ARM_MOTORS=false
