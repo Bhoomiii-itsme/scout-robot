@@ -17,6 +17,7 @@ set -u
 [ -f /etc/default/scout-robot ] && . /etc/default/scout-robot
 HERE=$(cd "$(dirname "$0")/.." && pwd)                 # .../capstone_slam/debug
 STAGE1_ARGS=${STAGE1_ARGS:-delete_db:=false}
+STAGE1_ARGS="$STAGE1_ARGS ${STAGE1_EXTRA:-}"   # one-off extra launch args, e.g. STAGE1_EXTRA=cam_reset:=false
 VLM_MODEL=${VLM_MODEL:-kd}
 RADIO_ARGS=${RADIO_ARGS:-}
 ARM_MOTORS=${ARM_MOTORS:-false}
