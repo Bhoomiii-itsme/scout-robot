@@ -149,6 +149,8 @@ def launch_setup(context):
             'rgb_camera.profile': f'640x480x{cam_fps}',
             'depth_module.profile': f'640x480x{depth_fps}',
             'config_file': os.path.join(cfg, 'realsense_l515.yaml'),   # global_time_enabled
+            'initial_reset': _arg(context, 'cam_reset'),   # USB reset of the L515 first: after a cold boot it
+                                                           # often streams colour but no depth until reset
         }.items())]))
 
     if use_ekf:
@@ -216,6 +218,8 @@ def generate_launch_description():
         DeclareLaunchArgument('require_release', default_value='true',
                               description='true = even when motors_enabled, the wheels turn only while the operator '
                                           'has released motion (/motion/release from radio_link)'),
+        DeclareLaunchArgument('cam_reset', default_value='true',
+                              description='hardware-reset the L515 at start (fixes "colour but no depth" after boot)'),
         DeclareLaunchArgument('cam_fps', default_value='15'),
         DeclareLaunchArgument('depth_fps', default_value='30'),
         DeclareLaunchArgument('check_running', default_value='true'),

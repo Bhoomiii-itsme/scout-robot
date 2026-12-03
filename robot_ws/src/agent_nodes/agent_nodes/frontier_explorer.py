@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Frontier explorer: drives Scout to the edge of the known map, one goal at a time, while the operator allows it.
+
+    /map (RTAB-Map OccupancyGrid) -> frontiers (free cells next to unknown) -> clusters -> best goal
+    -> /explore/navigate_to_pose (goal_mux, lowest priority) -> Nav2 -> cmd_vel_gate -> base (locks)
+
+Runs only while /explore/approved is True (set by radio_link when the operator says yes to
+"Start exploring" or "Continue"). False (STOP, "not yet", lost link) cancels the current goal at once.
+Nothing here bypasses a lock: goal_mux rejects explore goals without approval, cmd_vel_gate and
+base_controller still need the operator's release, and the safety monitor can stop everything.
+
+Goal choice: clusters of >= min_frontier_cells cells; score = size / (1 + distance). A goal that fails or
+times out is blacklisted (blacklist_radius_m) so the robot does not try the same spot forever.
+When no frontier is left, it reports "Exploration finished" on /user_response.
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections import deque
+from typing import List, Optional, Tuple
+
+import numpy as np
+import rclpy
+from action_msgs.msg import GoalStatus
+from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import OccupancyGrid
+from nav_msgs.srv import GetMap
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+from std_msgs.msg import Bool, String
+from tf2_ros import Buffer, TransformException, TransformListener
+
+LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+
+def find_frontiers(grid: np.ndarray, free_max: int = 25) -> np.ndarray:
+    """Boolean mask: free cells with at least one unknown 4-neighbour."""
+    free = (grid >= 0) & (grid <= free_max)
+    unk = grid < 0
+    nb = np.zeros_like(unk)
+    nb[1:, :] |= unk[:-1, :]
+    nb[:-1, :] |= unk[1:, :]
+    nb[:, 1:] |= unk[:, :-1]
+    nb[:, :-1] |= unk[:, 1:]
+    return free & nb
+
+
+def clusters(mask: np.ndarray) -> List[List[Tuple[int, int]]]:
+    """8-connected clusters of True cells, as lists of (row, col)."""
+    seen = np.zeros_like(mask)
+    out = []
+    rows, cols = mask.shape
+    for r0, c0 in zip(*np.nonzero(mask)):
+        if seen[r0, c0]:
+            continue
+        q = deque([(r0, c0)])
+        seen[r0, c0] = True
+        cl = []
+        while q:
+            r, c = q.popleft()
+            cl.append((r, c))
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    rr, cc = r + dr, c + dc
+                    if 0 <= rr < rows and 0 <= cc < cols and mask[rr, cc] and not seen[rr, cc]:
+                        seen[rr, cc] = True
+                        q.append((rr, cc))
+        out.append(cl)
+    return out
+
+
+def clear_of_walls(grid: np.ndarray, r: int, c: int, cells: int) -> bool:
+    r0, r1 = max(0, r - cells), min(grid.shape[0], r + cells + 1)
+    c0, c1 = max(0, c - cells), min(grid.shape[1], c + cells + 1)
+    return not np.any(grid[r0:r1, c0:c1] >= 65)
+
+
+class FrontierExplorer(Node):
+    def __init__(self) -> None:
+        super().__init__("frontier_explorer")
+        p = self.declare_parameter
+        p("map_topic", "/map")
+        p("map_frame", "map")              # frame of /map
+        p("goal_frame", "odom")            # Nav2's global frame (nav2_scout mode:=odom -> odom)
+        p("base_frame", "base_link")
+        p("min_frontier_cells", 8)
+        p("wall_clearance_m", 0.25)        # goal cell must have no wall this close
+        p("min_goal_dist_m", 0.4)
+        p("goal_timeout_s", 90.0)
+        p("blacklist_radius_m", 0.5)
+        p("period_s", 2.0)
+        g = lambda n: self.get_parameter(n).value  # noqa: E731
+        self.g = g
+        self.approved = False
+        self.map: Optional[OccupancyGrid] = None
+        self.blacklist: List[Tuple[float, float]] = []
+        self.goal_handle = None
+        self.goal_xy = None
+        self.goal_xy_map = None
+        self.goal_t = 0.0
+        self.busy = False
+        self.finished_told = False
+        self.lock = threading.Lock()
+        self.tf = Buffer()
+        TransformListener(self.tf, self)
+        self.client = ActionClient(self, NavigateToPose, "/explore/navigate_to_pose")
+        self.reply = self.create_publisher(String, "/user_response", 10)
+        self.state_pub = self.create_publisher(String, "/explore/status", LATCHED)
+        self.create_subscription(OccupancyGrid, g("map_topic"), self.on_map, LATCHED)
+        # RTAB-Map publishes /map only when the map changes (robot moving), so a standing robot may never
+        # send one: ask for it with /rtabmap/get_map when it is missing or old.
+        self.map_t = 0.0
+        self.map_cli = self.create_client(GetMap, "/rtabmap/get_map")
+        self.map_call = None
+        self.create_subscription(Bool, "/explore/approved", self.on_approved, LATCHED)
+        self.create_timer(float(g("period_s")), self.tick)
+        self.set_state("idle: waiting for the operator")
+        self.get_logger().info("frontier_explorer ready (runs only while /explore/approved is True)")
+
+    def set_state(self, s: str) -> None:
+        self.state_pub.publish(String(data=s))
+
+    def on_map(self, msg: OccupancyGrid) -> None:
+        self.map, self.map_t = msg, time.monotonic()
+
+    def refresh_map(self) -> None:
+        if time.monotonic() - self.map_t < 10.0 or self.map_call is not None or not self.map_cli.service_is_ready():
+            return
+        self.map_call = self.map_cli.call_async(GetMap.Request())
+
+        def done(f):
+            self.map_call = None
+            try:
+                m = f.result().map
+                if m.info.width > 0:
+                    self.on_map(m)
+            except Exception as exc:  # noqa: BLE001
+                self.get_logger().warn(f"get_map failed: {exc}", throttle_duration_sec=30.0)
+        self.map_call.add_done_callback(done)
+
+    def on_approved(self, msg: Bool) -> None:
+        was, self.approved = self.approved, bool(msg.data)
+        if was and not self.approved:
+            self.get_logger().info("exploring paused by the operator: cancelling the goal")
+            self.cancel()
+            self.set_state("paused by the operator")
+        elif self.approved and not was:
+            self.finished_told = False
+            self.blacklist.clear()
+            self.get_logger().info("exploring approved")
+            self.set_state("exploring")
+
+    def cancel(self) -> None:
+        with self.lock:
+            h, self.goal_handle, self.goal_xy = self.goal_handle, None, None
+        if h is not None:
+            h.cancel_goal_async()
+
+    # ------------------------------------------------------------------ goal choice
+    def robot_xy(self, frame: str) -> Optional[Tuple[float, float]]:
+        try:
+            t = self.tf.lookup_transform(frame, self.g("base_frame"), Time())
+        except TransformException:
+            return None
+        return t.transform.translation.x, t.transform.translation.y
+
+    def to_goal_frame(self, x: float, y: float) -> Optional[Tuple[float, float]]:
+        src, dst = self.map.header.frame_id or self.g("map_frame"), self.g("goal_frame")
+        if src == dst:
+            return x, y
+        try:
+            t = self.tf.lookup_transform(dst, src, Time())
+        except TransformException:
+            return None
+        q = t.transform.rotation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        c, s = math.cos(yaw), math.sin(yaw)
+        return t.transform.translation.x + c * x - s * y, t.transform.translation.y + s * x + c * y
+
+    def pick_goal(self) -> Optional[Tuple[float, float]]:
+        m = self.map
+        if m is None:
+            self.get_logger().warn("no /map yet", throttle_duration_sec=10.0)
+            return None
+        i = m.info
+        grid = np.asarray(m.data, dtype=np.int8).reshape(i.height, i.width)
+        robot = self.robot_xy(m.header.frame_id or self.g("map_frame"))
+        if robot is None:
+            self.get_logger().warn(f"no {m.header.frame_id}->{self.g('base_frame')} transform yet", throttle_duration_sec=10.0)
+            return None
+        clear = max(1, int(round(float(self.g("wall_clearance_m")) / i.resolution)))
+        best, best_score = None, -1.0
+        for cl in clusters(find_frontiers(grid)):
+            if len(cl) < int(self.g("min_frontier_cells")):
+                continue
+            # goal = the cluster cell closest to its centroid that is clear of walls
+            rs = np.array([c[0] for c in cl]); cs = np.array([c[1] for c in cl])
+            order = np.argsort((rs - rs.mean()) ** 2 + (cs - cs.mean()) ** 2)
+            cell = next(((int(rs[k]), int(cs[k])) for k in order[:50] if clear_of_walls(grid, rs[k], cs[k], clear)), None)
+            if cell is None:
+                continue
+            x = i.origin.position.x + (cell[1] + 0.5) * i.resolution
+            y = i.origin.position.y + (cell[0] + 0.5) * i.resolution
+            d = math.hypot(x - robot[0], y - robot[1])
+            if d < float(self.g("min_goal_dist_m")):
+                continue
+            if any(math.hypot(x - bx, y - by) < float(self.g("blacklist_radius_m")) for bx, by in self.blacklist):
+                continue
+            score = len(cl) / (1.0 + d)
+            if score > best_score:
+                best, best_score = (x, y), score
+        return best
+
+    # ------------------------------------------------------------------ loop
+    def tick(self) -> None:
+        if self.approved:
+            self.refresh_map()
+        if not self.approved or self.busy:
+            return
+        with self.lock:
+            active = self.goal_handle is not None
+        if active:
+            if time.monotonic() - self.goal_t > float(self.g("goal_timeout_s")):
+                self.get_logger().warn("explore goal timed out: blacklisting it")
+                self.blacklist.append(self.goal_xy_map)
+                self.cancel()
+            return
+        goal = self.pick_goal()
+        if goal is None:
+            if self.map is not None and self.robot_xy(self.map.header.frame_id or "map") is not None \
+                    and not self.finished_told:
+                self.finished_told = True
+                self.reply.publish(String(data="Exploration finished: no unexplored edges left that I can reach."))
+                self.set_state("finished")
+            return
+        gxy = self.to_goal_frame(*goal)
+        if gxy is None:
+            self.get_logger().warn("no transform to the goal frame yet", throttle_duration_sec=10.0)
+            return
+        if not self.client.server_is_ready():
+            self.set_state("waiting for goal_mux / Nav2")
+            return
+        msg = NavigateToPose.Goal()
+        msg.pose.header.frame_id = self.g("goal_frame")
+        msg.pose.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x, msg.pose.pose.position.y = gxy
+        msg.pose.pose.orientation.w = 1.0
+        self.busy = True
+        self.goal_xy_map = goal
+        self.get_logger().info(f"explore goal ({goal[0]:.2f}, {goal[1]:.2f}) map -> ({gxy[0]:.2f}, {gxy[1]:.2f}) {self.g('goal_frame')}")
+        self.set_state(f"going to ({goal[0]:.1f}, {goal[1]:.1f})")
+        self.client.send_goal_async(msg).add_done_callback(self.on_accept)
+
+    def on_accept(self, fut) -> None:
+        self.busy = False
+        h = fut.result()
+        if not h.accepted:
+            self.get_logger().info("explore goal rejected (goal_mux busy, not approved or safety stop)")
+            return
+        if not self.approved:
+            h.cancel_goal_async()
+            return
+        with self.lock:
+            self.goal_handle, self.goal_t = h, time.monotonic()
+        h.get_result_async().add_done_callback(lambda f, h=h: self.on_result(h, f))
+
+    def on_result(self, h, fut) -> None:
+        status = fut.result().status
+        with self.lock:
+            if self.goal_handle is h:
+                self.goal_handle = None
+        if status != GoalStatus.STATUS_SUCCEEDED and self.approved:
+            self.blacklist.append(self.goal_xy_map)
+            self.get_logger().info(f"explore goal ended with status {status}: blacklisted, picking another")
+        elif status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info("explore goal reached")
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = FrontierExplorer()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

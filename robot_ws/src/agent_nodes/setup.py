@@ -26,6 +26,7 @@ setup(
             "query_node = agent_nodes.query_node:main",
             "alert_node = agent_nodes.alert_node:main",
             "goal_mux = agent_nodes.goal_mux:main",
+            "frontier_explorer = agent_nodes.frontier_explorer:main",
         ],
     },
 )

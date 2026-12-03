@@ -75,6 +75,11 @@
       <span id="pttLabel">Hold to talk</span>
     </button>
     <div class="hint" id="pttHint">Hold the button (or the space bar), speak, release.</div>
+    <div class="listenrow">
+      <button class="primary" id="listenBtn" aria-pressed="false">🎤 Start always-on listening</button>
+      <span class="meter" title="Microphone level"><i id="micLevel"></i></span>
+    </div>
+    <div class="hint" id="listenHint">Always-on: start every command with "Scout", e.g. "Scout, what do you see?". "Stop" always works on its own; "yes" / "no" work on their own while Scout is asking.</div>
     <form id="cmdForm" class="cmdrow" autocomplete="off">
       <input id="cmdText" maxlength="180" placeholder="Type or speak a command…">
       <button type="submit" class="primary">Send</button>
@@ -109,7 +114,7 @@
               <button class="ghost" data-wmapmode="height" title="Obstacles coloured by height above the floor">Height</button>
               <button class="ghost" data-wmapmode="photo" title="The camera's colours, seen from above">Photo</button>
             </span>
-            <button class="ghost" id="wFollow" aria-pressed="true">Follow robot</button>
+            <button class="ghost" id="wFollow" aria-pressed="false">Follow robot</button>
             <button class="ghost" id="wFit">Fit</button>
             <button class="ghost danger" id="resetMapBtn" title="Start a new, empty map (asks first)">Reset map</button>
           </div>

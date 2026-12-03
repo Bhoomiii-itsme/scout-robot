@@ -6,7 +6,7 @@
 const WV = {
   base: null, st: {}, timer: null, busy: false, fails: 0,
   mapImg: null, mapVer: null, mapLoading: false, lastMapFetch: 0, mapSession: undefined,
-  trail: [], view: { s: 0, x: 0, y: 0 }, follow: true, fitted: false,
+  trail: [], view: { s: 0, x: 0, y: 0 }, follow: false, fitted: false, userMoved: false,
   mode: localStorage.getItem('scoutOp.mapMode') || 'height',
   img: { kind: 'depth', busy: false, pal: localStorage.getItem('scoutOp.depthPal') || 'rainbow' },
   heightTicksFor: 0, depthTicksFor: 0,
@@ -132,6 +132,7 @@ WV.c2w = (cx, cy) => { const v = WV.view; return [v.x + (cx - wcv.width / 2) / v
 WV.fit = function () {
   const m = WV.st.map; if (!m) return;
   WV.size();
+  if (wcv.width < 50) return;                               // card not laid out yet
   const W = m.w * m.res, H = m.h * m.res;
   WV.view.s = Math.max(10, Math.min(wcv.width / W, wcv.height / H) * 0.92);
   WV.view.x = m.ox + W / 2; WV.view.y = m.oy + H / 2; WV.fitted = true;
@@ -144,6 +145,7 @@ WV.draw = function () {
   const s = WV.st, m = s.map, p = s.pose || {};
   const pose = p.map || (m ? null : p.odom);
   if (!WV.view.s) WV.view.s = 60 * d;
+  if (!WV.userMoved && m && wcv.width > 50) WV.fit();      // keep the whole map in view until the user zooms/pans
   if (WV.follow && pose) { WV.view.x = pose[0]; WV.view.y = pose[1]; }
   wctx.strokeStyle = 'rgba(66,77,28,.13)'; wctx.lineWidth = 1;
   const [x0, y1] = WV.c2w(0, 0), [x1, y0] = WV.c2w(wcv.width, wcv.height);
@@ -180,7 +182,7 @@ WV.draw = function () {
 (function mapInput() {
   let drag = null; const pts = new Map(); let pinch = null;
   const pos = (e) => { const r = wcv.getBoundingClientRect(), d = devicePixelRatio || 1; return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; };
-  const setFollow = (on) => { WV.follow = on; $('wFollow').setAttribute('aria-pressed', String(on)); };
+  const setFollow = (on) => { WV.follow = on; $('wFollow').setAttribute('aria-pressed', String(on)); if (on) WV.userMoved = true; };
   wcv.addEventListener('pointerdown', (e) => { wcv.setPointerCapture(e.pointerId); pts.set(e.pointerId, pos(e)); drag = pos(e); });
   wcv.addEventListener('pointermove', (e) => {
     const p = pos(e);
@@ -189,23 +191,25 @@ WV.draw = function () {
     pts.set(e.pointerId, p);
     if (pts.size === 2) {
       const [a, b] = [...pts.values()], dist = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      WV.userMoved = true;
       if (pinch) WV.view.s = Math.min(800, Math.max(5, WV.view.s * dist / pinch));
       pinch = dist; WV.draw(); return;
     }
-    if (drag) { setFollow(false); WV.view.x -= (p[0] - drag[0]) / WV.view.s; WV.view.y += (p[1] - drag[1]) / WV.view.s; drag = p; WV.draw(); }
+    if (drag) { setFollow(false); WV.userMoved = true; WV.view.x -= (p[0] - drag[0]) / WV.view.s; WV.view.y += (p[1] - drag[1]) / WV.view.s; drag = p; WV.draw(); }
   });
   const end = (e) => { pts.delete(e.pointerId); pinch = null; drag = pts.size ? [...pts.values()][0] : null; };
   wcv.addEventListener('pointerup', end); wcv.addEventListener('pointercancel', end);
   wcv.addEventListener('wheel', (e) => {
     e.preventDefault();
     const p = pos(e), before = WV.c2w(p[0], p[1]);
+    WV.userMoved = true;
     WV.view.s = Math.min(800, Math.max(5, WV.view.s * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
     if (!WV.follow) { const after = WV.c2w(p[0], p[1]); WV.view.x += before[0] - after[0]; WV.view.y += before[1] - after[1]; }
     WV.draw();
   }, { passive: false });
   document.querySelectorAll('[data-wmapmode]').forEach((b) => b.addEventListener('click', () => WV.setMode(b.dataset.wmapmode)));
   $('wFollow').addEventListener('click', () => { setFollow(!WV.follow); WV.draw(); });
-  $('wFit').addEventListener('click', () => { setFollow(false); WV.fit(); WV.draw(); });
+  $('wFit').addEventListener('click', () => { setFollow(false); WV.userMoved = false; WV.fit(); WV.draw(); });
   window.addEventListener('resize', WV.draw);
 })();
 

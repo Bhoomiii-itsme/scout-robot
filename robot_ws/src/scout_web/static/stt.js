@@ -125,3 +125,75 @@ const typing = () => ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeEle
 document.addEventListener('keydown', (e) => { if (e.code === 'Space' && !e.repeat && !typing()) pttDown(e); });
 document.addEventListener('keyup', (e) => { if (e.code === 'Space' && !typing()) pttUp(e); });
 
+
+/* ------------------------------------------------------------ always-on listening (operator site only)
+   Uses the offline Vosk model in this browser (no audio leaves the computer). Each finished phrase is checked:
+     "stop" anywhere              -> STOP at once (no wake word needed)
+     "Scout, <command>"           -> sent like a typed command (includes "Scout, continue" / "Scout, start exploring")
+     "yes" / "no" alone           -> only while Scout's question card is showing
+   Anything else is ignored, so normal talk in the room does not become a command. */
+const LISTEN = { on: false, audio: null, rec: null };
+const WAKE = /^(hey |ok |okay )?(scout|scott|scoot|scouts|skout|scald)\b[ ,.!]*/i;
+async function listenStart() {
+  const hint = $('listenHint');
+  if (LISTEN.on || LISTEN.starting) return;
+  LISTEN.starting = true;
+  try {
+    if (!window.Vosk) await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'vosk/vosk.js'; s.onload = res; s.onerror = () => rej(new Error('vosk/vosk.js did not load')); document.head.appendChild(s); });
+    if (!STT.voskModel) { hint.textContent = 'Loading the offline voice model (first time: ~40 MB)…'; STT.voskModel = await Vosk.createModel('vosk/model.tar.gz'); }
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    const ac = new AudioContext();
+    const rec = new STT.voskModel.KaldiRecognizer(ac.sampleRate);
+    rec.on('result', (m) => { const t = (m.result.text || '').trim(); if (t) onHeard(t); });
+    rec.on('partialresult', (m) => { if (m.result.partial) hint.textContent = 'Hearing: "' + m.result.partial + '"'; });
+    const src = ac.createMediaStreamSource(stream), node = ac.createScriptProcessor(4096, 1, 1);
+    node.onaudioprocess = (ev) => {
+      const d = ev.inputBuffer.getChannelData(0); let sum = 0; for (let i = 0; i < d.length; i += 8) sum += d[i] * d[i];
+      $('micLevel').style.width = Math.min(100, Math.sqrt(sum / (d.length / 8)) * 400) + '%';
+      try { rec.acceptWaveform(ev.inputBuffer); } catch (e) { /* ignore */ }
+    };
+    src.connect(node); node.connect(ac.destination);
+    const track = stream.getAudioTracks()[0];
+    LISTEN.audio = { stream, ac, node, rec }; LISTEN.on = true;
+    track.onended = () => { listenStop(); hint.textContent = 'The microphone was disconnected.'; };
+    $('listenBtn').setAttribute('aria-pressed', 'true'); $('listenBtn').textContent = '🎤 Listening… (click to stop)';
+    hint.textContent = `Listening with "${track.label || 'microphone'}". Say "Scout, …" for a command; "stop" always works.`;
+    localStorage.setItem('scoutOp.listen', '1');
+  } catch (e) {
+    const why = e.name === 'NotAllowedError' ? 'Chrome blocked the microphone: click the 🔒/mic icon in the address bar and allow it, then try again.'
+      : e.name === 'NotFoundError' ? 'No microphone found. Plug one in or check Ubuntu Settings → Sound → Input.'
+        : 'Voice error: ' + (e.message || e);
+    hint.textContent = why; listenStop(true);
+  } finally { LISTEN.starting = false; }
+}
+function listenStop(keepPref) {
+  const a = LISTEN.audio; LISTEN.audio = null; LISTEN.on = false;
+  if (a) { try { a.node.disconnect(); a.stream.getTracks().forEach((t) => t.stop()); a.ac.close(); a.rec.remove(); } catch (e) { /* ignore */ } }
+  $('listenBtn').setAttribute('aria-pressed', 'false'); $('listenBtn').textContent = '🎤 Start always-on listening';
+  $('micLevel').style.width = '0';
+  if (!keepPref) localStorage.removeItem('scoutOp.listen');
+}
+function onHeard(t) {
+  const hint = $('listenHint');
+  if (/\b(stop|halt|freeze)\b/i.test(t)) { hint.textContent = `Heard "${t}": STOP`; sendStop(); return; }
+  const m = t.match(WAKE);
+  if (m) {
+    const cmd = t.slice(m[0].length).trim();
+    if (!cmd) { hint.textContent = 'Yes? Say "Scout, " and the command in one go.'; return; }
+    hint.textContent = `Heard "${t}": sending "${cmd}"`; sendCommand(cmd); return;
+  }
+  const yn = typeof yesNo === 'function' ? yesNo(t) : null;
+  if (yn && $('askCard') && !$('askCard').hidden && t.split(' ').length <= 4) { hint.textContent = `Heard "${t}": ${yn}`; answerExplore(yn === 'yes'); return; }
+  hint.textContent = `Heard "${t}" (ignored: start with "Scout")`;
+}
+if ($('listenBtn')) {
+  $('listenBtn').addEventListener('click', () => { if (LISTEN.starting) return; if (LISTEN.on) listenStop(); else listenStart(); });
+  if (localStorage.getItem('scoutOp.listen')) {      // browsers need one click on the page before the mic can start
+    $('listenHint').textContent = 'Always-on listening was on: click anywhere on the page to start it again.';
+    document.addEventListener('pointerdown', function once(e) {
+      document.removeEventListener('pointerdown', once);
+      if (e.target.closest && e.target.closest('#listenBtn')) return;   // the button's own click handles it
+      listenStart();
+    });
+  }
+}

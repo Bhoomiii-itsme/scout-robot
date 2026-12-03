@@ -45,6 +45,9 @@ def generate_launch_description():
              remappings=action_remap("navigate_to_pose", "/operator/navigate_to_pose")),
         Node(package="agent_nodes", executable="alert_node", name="alert_node",
              output="screen", parameters=[{"initial_mode": mode}]),
+        # Frontier exploration: sends goals only while the operator approved exploring (/explore/approved).
+        Node(package="agent_nodes", executable="frontier_explorer", name="frontier_explorer", output="screen",
+             parameters=[{"goal_frame": map_frame, "base_frame": "base_link"}]),
         Node(package="agent_nodes", executable="goal_mux", name="goal_mux", output="screen",
              condition=IfCondition(LaunchConfiguration("use_goal_mux")),
              parameters=[{"nav2_action": "/navigate_to_pose"}]),
