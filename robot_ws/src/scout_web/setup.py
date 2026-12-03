@@ -31,6 +31,6 @@ setup(
     license='MIT',
     entry_points={'console_scripts': [
         'web_console = scout_web.web_console:main',
-        'lora_link = scout_web.lora_link:main',
+        'radio_link = scout_web.radio_link:main',
     ]},
 )

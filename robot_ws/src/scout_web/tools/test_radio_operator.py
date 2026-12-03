@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test helper: plays the operator end of the LoRa link on a serial port and checks the robot's answers.
+"""Test helper: plays the operator end of the radio link on a serial port and checks the robot's answers.
   python3 test_lora_operator.py /dev/pts/B
 Sends: status request, a perception question, a motion command (must be REFUSED while locked), stop."""
 import os
@@ -9,9 +9,9 @@ import time
 import serial
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scout_web'))
-from lora_proto import frame, parse_status, unframe  # noqa: E402
+from radio_proto import frame, parse_status, unframe  # noqa: E402
 
-port = serial.Serial(sys.argv[1], 9600, timeout=0.2)
+port = serial.Serial(sys.argv[1], 115200, timeout=0.2)
 got = []
 
 
@@ -30,6 +30,7 @@ def listen(sec):
                     print('     status:', parse_status(body))
 
 
+port.write(b'#RSSI -48\n')   # an ESP32 bridge notice: must never be treated as a command
 for cmd in ['?', 'Q what do you see?', 'Q go to the door', 'Q switch to autonomous mode', 'X', 'D', 'Q go to 1.0 2.0']:
     line = frame(cmd)
     print('->', line)

@@ -23,14 +23,14 @@
     <span class="badge warn" id="safetyBadge" title="Safety monitor">SAFETY ?</span>
     <span class="badge soft" id="modeBadge" title="Agent mode">MODE ?</span>
   </div>
-  <button class="stop" id="stopBtn" title="Sends STOP over LoRa (always allowed)">STOP</button>
+  <button class="stop" id="stopBtn" title="Sends STOP over the radio link (always allowed)">STOP</button>
 </header>
 
 <div class="notice" id="notice" hidden></div>
 
 <main class="grid opgrid">
   <section class="card radio">
-    <div class="cardhead"><h2>LoRa radio</h2><span class="muted" id="linkInfo"></span></div>
+    <div class="cardhead"><h2>Radio link</h2><span class="muted" id="linkInfo"></span></div>
     <div class="radiorow">
       <button class="primary" id="connectBtn">Connect radio</button>
       <button class="ghost" id="pingBtn" disabled>Ask status</button>
@@ -38,11 +38,11 @@
     </div>
     <details class="sttopts" id="radioOpts">
       <summary>Radio settings</summary>
-      <label>Baud <select id="baudSel"><option selected>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></label>
-      <label>Module <select id="modeSel"><option value="transparent">Transparent UART (EBYTE E22/E220/E32, ESP32 gateway)</option><option value="rylr">REYAX RYLR89x / RYLR998 (AT commands)</option></select></label>
-      <label>Robot address <input id="addrIn" size="4" value="1" inputmode="numeric"></label>
+      <label>Baud <select id="baudSel"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option selected>115200</option></select></label>
+      <label>Radio <select id="modeSel"><option value="espnow" selected>ESP32 ESP-NOW bridge (115200)</option><option value="transparent">LoRa, transparent UART (EBYTE E22/E220/E32)</option><option value="rylr">LoRa, REYAX RYLR89x / RYLR998</option></select></label>
+      <label>LoRa robot address <input id="addrIn" size="4" value="1" inputmode="numeric"></label>
       <label>PIN <input id="pinIn" size="8" autocomplete="off"></label>
-      <label>Gap between packets (s) <input id="gapIn" size="4" value="1.0"></label>
+      <label>Gap between packets (s) <input id="gapIn" size="4" value="0.1"></label>
       <label>Map page <input id="mapUrlIn" size="28" value="http://192.168.55.1:8080/"></label>
     </details>
     <div class="log small" id="rawLog" hidden></div>

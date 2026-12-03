@@ -552,7 +552,7 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
         def do_POST(self):  # noqa: N802
             path = urlparse(self.path).path
             if not node.panels and path != '/api/stop':   # stop is always accepted
-                return self._json(403, {'ok': False, 'reason': 'commands go over the LoRa link; this page is view-only'})
+                return self._json(403, {'ok': False, 'reason': 'commands go over the radio link; this page is view-only'})
             if pin and self.headers.get('X-Pin', '') != pin:
                 return self._json(403, {'ok': False, 'reason': 'wrong or missing PIN'})
             n = min(int(self.headers.get('Content-Length', '0') or 0), 4096)

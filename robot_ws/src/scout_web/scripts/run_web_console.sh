@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # HOST (Jetson): start/stop the web test view (map + depth) in the scout_auto container.
-# It is view-only: commands go over LoRa (lora_link). Motion locks are not touched.
+# It is view-only: commands go over the radio link (radio_link). Motion locks are not touched.
 #   bash run_web_console.sh start [extra ros args, e.g. "-p floor_sensor_fitted:=true"]
 #   bash run_web_console.sh stop | status
 # Uses the same loopback DDS config as the stack (debug/cyclonedds_localhost.xml).

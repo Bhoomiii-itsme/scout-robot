@@ -1,7 +1,8 @@
-"""LoRa line protocol shared by the robot (lora_link node) and the operator app. Pure Python, no ROS.
+"""Radio line protocol shared by the robot (radio_link node) and the tests. Pure Python, no ROS.
+The operator website implements the same rules in docs/operator.js.
 
 One ASCII line per packet:  <body>*XX   (XX = XOR of the body bytes, two hex digits).
-See lora_link.py for the message types.
+See radio_link.py for the message types.
 """
 from __future__ import annotations
 
@@ -78,3 +79,20 @@ def parse_status(body: str) -> dict:
             except ValueError:
                 pass
     return out
+
+
+def split_text(text: str, size: int, max_parts: int = 4):
+    """Split text into <= max_parts pieces of <= size ASCII bytes, preferring word boundaries."""
+    text = ' '.join((text or '').encode('ascii', 'replace').decode('ascii').split())
+    parts = []
+    while text and len(parts) < max_parts:
+        if len(text) <= size:
+            parts.append(text)
+            break
+        cut = text.rfind(' ', 0, size)
+        cut = cut if cut > size // 2 else size
+        parts.append(text[:cut])
+        text = text[cut:].lstrip()
+    if text and len(parts) == max_parts and not parts[-1].endswith(text[-1:]):
+        parts[-1] = parts[-1][:size - 3] + '...'
+    return parts or ['']

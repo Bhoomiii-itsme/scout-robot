@@ -141,7 +141,7 @@ function renderState() {
     ['Safety', pill(safety === 'OK' ? 'ok' : safety === 'UNKNOWN' ? 'off' : 'bad', safety)],
     ['Front floor sensor', cfg.floor_sensor_fitted ? pill('ok', 'fitted') : pill('off', 'not fitted yet')],
     ['Active goal', esc(s.goal || 'idle')],
-    ['Web commands', !cfg.operator_panels ? pill('ok', 'view-only · commands go over LoRa') : cfg.allow_motion_commands ? pill('warn', 'motion allowed when unlocked') : pill('ok', 'talk only, no motion')],
+    ['Web commands', !cfg.operator_panels ? pill('ok', 'view-only · commands go over the radio link') : cfg.allow_motion_commands ? pill('warn', 'motion allowed when unlocked') : pill('ok', 'talk only, no motion')],
     ['CPU', sys.load1 !== undefined ? `load ${sys.load1.toFixed(1)} / ${sys.cpus} cores` + (sys.cpu_temp_c ? `, ${sys.cpu_temp_c.toFixed(0)} °C` : '') : '—'],
     ['Memory', sys.mem_used_mb ? `${(sys.mem_used_mb / 1024).toFixed(1)} / ${(sys.mem_total_mb / 1024).toFixed(1)} GB` : '—'],
   ];

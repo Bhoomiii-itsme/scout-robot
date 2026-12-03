@@ -2,7 +2,7 @@
 """Test helper: two linked pseudo-serial ports, like two LoRa radios in range of each other.
 Prints the two device paths, then relays bytes both ways until killed.
   python3 fake_radio_pair.py   ->  /dev/pts/A  /dev/pts/B
-Run lora_link on A (-p port:=/dev/pts/A) and the test operator on B."""
+Run radio_link on A (-p port:=/dev/pts/A) and the test operator on B."""
 import os
 import select
 import sys

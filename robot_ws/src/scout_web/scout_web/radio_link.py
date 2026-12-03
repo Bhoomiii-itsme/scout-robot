@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""LoRa text link: commands, VLM captions, replies, alerts and a tiny status line over a serial LoRa radio.
+"""Radio text link: commands, VLM captions, replies, alerts and a tiny status line over a serial radio.
 
-LoRa carries a few hundred bytes per second at best, so ONLY short text goes over it: no map, no images.
-The map/website stays on the robot's Wi-Fi hotspot; this link is the long-range / backup channel.
-
-Radio: any LoRa module that behaves as a transparent UART (bytes in on one side come out on the
-other), e.g. EBYTE E22/E220/E32 in transparent mode, or a USB LoRa stick in the same mode. Set
-`mode:=rylr` for REYAX RYLR89x/RYLR998 modules (AT+SEND framing).
+Default radio: an ESP32 running firmware/scout_espnow_bridge (ESP-NOW, ~250-byte packets), plugged into a
+Jetson USB port. The same code also drives LoRa modules (mode:=transparent for EBYTE E22/E220/E32,
+mode:=rylr for REYAX RYLR89x/RYLR998). The motor ESP32 on /dev/ttyTHS0 is NEVER opened by this node.
+Only short text goes over the radio: no map, no images (those stay on the Wi-Fi/USB test page).
 
 Wire format: one ASCII line per packet, at most max_line bytes, ending in *XX (XOR checksum of
-everything before the '*', two hex digits) so corrupted packets are dropped.
+everything before the '*', two hex digits) so corrupted or foreign packets are dropped.
+Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRED, ...), never commands.
 
   robot -> operator
     S <seq> L<0|1> G<L|F|S|?> F<O|S|?> M<A|H|?> P<x>,<y>,<yaw_deg> V<v>     status (every status_period_s,
                                                                           and at once when lock/safety changes)
     C <caption>       new VLM caption           R <reply>      query_node reply (/user_response)
     A <I|W|C> <text>  alert                     K <ok|no> <reason>   command acknowledged / refused
+    + <more text>     continuation of the previous C/R/A line when the text did not fit in one packet
   operator -> robot  (prefixed by the PIN when pin is set:  "<pin> Q go to the door*XX")
     Q <text>   operator text -> /user_query (same motion rule as the web page)
     X          stop (always allowed)
@@ -41,7 +41,10 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
 
 from scout_web.command_filter import MotionGuard, clean_text
-from scout_web.lora_proto import frame, rylr_parse, rylr_send, unframe
+import glob
+import os
+
+from scout_web.radio_proto import frame, rylr_parse, rylr_send, split_text, unframe
 
 try:
     from custom_msgs.msg import Alert as AlertMsg
@@ -52,21 +55,21 @@ LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
-class LoraLink(Node):
+class RadioLink(Node):
     def __init__(self) -> None:
-        super().__init__('lora_link')
+        super().__init__('radio_link')
         ro = ParameterDescriptor(read_only=True)
         p = self.declare_parameter
-        p('port', '/dev/ttyUSB0', ro)
-        p('baud', 9600, ro)
-        p('mode', 'transparent', ro)          # transparent | rylr
+        p('port', 'auto', ro)                 # auto = first USB serial ESP32 (never /dev/ttyTHS*)
+        p('baud', 115200, ro)                 # ESP32 bridge: 115200; LoRa modules: usually 9600
+        p('mode', 'espnow', ro)               # espnow | transparent | rylr
         p('rylr_address', 0, ro)              # destination address for AT+SEND (rylr mode)
-        p('max_line', 200, ro)                # bytes per packet, incl. checksum
-        p('min_gap_s', 1.0, ro)               # airtime: at most one packet per gap
+        p('max_line', 240, ro)                # bytes per packet incl. checksum (ESP-NOW: <= 248; LoRa: ~200)
+        p('min_gap_s', 0.05, ro)              # at most one packet per gap (LoRa: ~1.0 for airtime)
         p('status_period_s', 15.0, ro)
         p('pin', '', ro)
         p('allow_motion_commands', False,
-          ParameterDescriptor(read_only=True, description='false = LoRa can never send a motion command'))
+          ParameterDescriptor(read_only=True, description='false = the radio can never send a motion command'))
         p('odom_topic', '/odometry/filtered', ro)
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
@@ -79,8 +82,9 @@ class LoraLink(Node):
         self.seq = 0
         self.last_key = None
 
-        self.create_subscription(String, '/vlm/caption', lambda m: self.send('C ' + m.data), 10)
-        self.create_subscription(String, '/user_response', lambda m: self.send('R ' + m.data), 10)
+        self.create_subscription(String, '/vlm/caption', lambda m: self.send_text('C', m.data), 10)
+        self.create_subscription(String, '/user_response', lambda m: self.send_text('R', m.data), 10)
+        self.radio_state = {}
         self.create_subscription(String, '/cmd_vel_gate/state', self.on_gate, LATCHED)
         self.create_subscription(String, '/safety/status', self.on_safety, LATCHED)
         self.create_subscription(String, '/agent_mode', self.on_mode, 10)
@@ -118,7 +122,7 @@ class LoraLink(Node):
         self.pose = (m.pose.pose.position.x, m.pose.pose.position.y, math.degrees(yaw), m.twist.twist.linear.x)
 
     def on_alert(self, m):
-        self.send(f'A {(m.level or "I")[0]} {m.message or m.class_label}')
+        self.send_text('A', f'{(m.level or "I")[0]} {m.message or m.class_label}')
 
     def _locked(self):
         return bool(self.guard.lock_reasons(self.gate, self.motors, time.monotonic() - self.motors_t))
@@ -144,7 +148,7 @@ class LoraLink(Node):
         pin = str(self.g('pin') or '')
         if pin:
             if not body.startswith(pin + ' '):
-                self.get_logger().warn('LoRa packet without the right PIN ignored')
+                self.get_logger().warn('radio packet without the right PIN ignored')
                 return
             body = body[len(pin) + 1:]
         cmd, _, arg = body.partition(' ')
@@ -164,14 +168,19 @@ class LoraLink(Node):
             if moves:
                 reasons = self.guard.lock_reasons(self.gate, self.motors, time.monotonic() - self.motors_t)
                 if reasons:
-                    self.get_logger().warn(f'LoRa: refused motion command {text!r}: {"; ".join(reasons)}')
+                    self.get_logger().warn(f'radio: refused motion command {text!r}: {"; ".join(reasons)}')
                     self.send('K no locked: ' + reasons[0])
                     return
             self.query_pub.publish(String(data=text))
-            self.get_logger().info(f'LoRa command -> /user_query: {text!r} ({kind})')
+            self.get_logger().info(f'radio command -> /user_query: {text!r} ({kind})')
             self.send(f'K ok {kind.lower()}')
 
     # ---------------------------------------------------------- radio
+    def send_text(self, kind: str, text: str):
+        """Long text -> first line '<kind> ...' then '+ ...' continuation lines (max 4 packets)."""
+        for i, part in enumerate(split_text(text, int(self.g('max_line')) - 5, max_parts=4)):
+            self.send(('+ ' if i else kind + ' ') + part)
+
     def send(self, body: str, front: bool = False):
         line = frame(body, int(self.g('max_line')))
         with self.out_lock:
@@ -183,7 +192,28 @@ class LoraLink(Node):
         else:
             self.ser.write(line.encode('ascii') + b'\n')
 
+    def _pick_port(self):
+        port = str(self.g('port'))
+        if port == 'auto':
+            cands = sorted(glob.glob('/dev/serial/by-id/*')) + sorted(glob.glob('/dev/ttyUSB*')) + sorted(glob.glob('/dev/ttyACM*'))
+            pref = [c for c in cands if any(k in c for k in ('CP210', 'CH34', 'CH9102', 'Espressif', 'USB_JTAG', 'Silicon_Labs', '1a86'))]
+            port = (pref or cands or [''])[0]
+        real = os.path.realpath(port) if port else ''
+        if not port or os.path.basename(real).startswith('ttyTHS'):
+            raise RuntimeError('no USB radio found' if not port else f'{port} is the motor UART, refusing')
+        return port
+
+    def _bridge_notice(self, raw: str):
+        raw = raw.strip()
+        if raw.startswith('#RSSI'):
+            self.radio_state['rssi'] = raw[5:].strip()
+        elif raw.startswith(('#LINK', '#PAIRED', '#READY', '#UNPAIRED', '#ERR')):
+            self.get_logger().info(f'radio: {raw[1:]}')
+
     def _parse_rx(self, raw: str):
+        if raw.startswith('#'):
+            self._bridge_notice(raw)
+            return None
         if self.g('mode') == 'rylr':
             raw, _rssi = rylr_parse(raw)
             if raw is None:
@@ -197,10 +227,15 @@ class LoraLink(Node):
         while rclpy.ok():
             if self.ser is None:
                 try:
-                    self.ser = serial.Serial(self.g('port'), int(self.g('baud')), timeout=0.1)
-                    self.get_logger().info(f'LoRa radio open on {self.g("port")} ({self.g("mode")})')
+                    port = self._pick_port()
+                    self.ser = serial.Serial(port, int(self.g('baud')), timeout=0.1)
+                    self.get_logger().info(f'radio open on {port} ({self.g("mode")}, {self.g("baud")} baud)')
+                    if self.g('mode') == 'espnow':
+                        time.sleep(1.5)            # opening the port resets most ESP32 boards
+                        self.ser.reset_input_buffer()
+                        self.ser.write(b'#STATUS\n')
                 except Exception as exc:
-                    self.get_logger().warn(f'LoRa radio not available ({exc}); retrying', throttle_duration_sec=30.0)
+                    self.get_logger().warn(f'radio not available ({exc}); retrying', throttle_duration_sec=30.0)
                     time.sleep(5.0)
                     continue
             try:
@@ -220,7 +255,7 @@ class LoraLink(Node):
                         self._write(line)
                         last_tx = now
             except Exception as exc:
-                self.get_logger().warn(f'LoRa radio error: {exc}; reopening')
+                self.get_logger().warn(f'radio error: {exc}; reopening')
                 try:
                     self.ser.close()
                 except Exception:
@@ -231,7 +266,7 @@ class LoraLink(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = LoraLink()
+    node = RadioLink()
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):

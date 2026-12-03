@@ -1,9 +1,10 @@
-/* Scout operator site: talks to the robot over a LoRa radio plugged into THIS computer (Web Serial).
-   Protocol: see robot_ws/src/scout_web/scout_web/lora_link.py. One ASCII line per packet, "<body>*XX".
+/* Scout operator site: talks to the robot through a radio plugged into THIS computer (Web Serial):
+   an ESP32 running firmware/scout_espnow_bridge (ESP-NOW), or a LoRa module.
+   Protocol: see robot_ws/src/scout_web/scout_web/radio_link.py. One ASCII line per packet, "<body>*XX".
    Motion is decided on the robot: it refuses motion text while either motor lock is on. */
 'use strict';
 const $ = (id) => document.getElementById(id);
-const S = { state: { config: {} }, status: null, statusAt: 0, lastRx: 0, rssi: null };
+const S = { state: { config: {} }, status: null, statusAt: 0, lastRx: 0, rssi: null, link: 'ok', pairedWith: '' };
 const LS = (k, d) => localStorage.getItem('scoutOp.' + k) ?? d;
 const setLS = (k, v) => localStorage.setItem('scoutOp.' + k, v);
 const fmtT = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -54,6 +55,7 @@ async function connectRadio() {
     $('pingBtn').disabled = false; $('describeBtn').disabled = false;
     $('conn').textContent = 'radio connected · waiting for the robot';
     if ($('modeSel').value === 'rylr') await rawWrite('AT\r\n');
+    if ($('modeSel').value === 'espnow') { await new Promise((r) => setTimeout(r, 1500)); await rawWrite('#STATUS\n'); }  // opening the port resets the ESP32
     readLoop(port);
     enqueue('?');
   } catch (e) {
@@ -97,7 +99,7 @@ async function pump() {
   if (R.pumping) return; R.pumping = true;
   try {
     while (R.queue.length && R.writer) {
-      const gap = Math.max(0.2, Number($('gapIn').value) || 1) * 1000;
+      const gap = Math.max(0.05, Number($('gapIn').value) || 0.1) * 1000;
       const wait = R.lastTx + gap - Date.now();
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       const line = R.queue.shift();
@@ -109,8 +111,19 @@ async function pump() {
     }
   } finally { R.pumping = false; }
 }
+function onBridgeNotice(raw) {             // '#...' lines come from the ESP32 bridge itself, never from the robot
+  const [tag, ...rest] = raw.slice(1).split(' '); const text = rest.join(' ');
+  if (tag === 'RSSI') S.rssi = Number(text);
+  else if (tag === 'LINK') S.link = text.startsWith('lost') ? 'lost' : 'ok';
+  else if (tag === 'PAIRED') { S.pairedWith = text; notice(''); }
+  else if (tag === 'READY' || tag === 'STATUS') S.bridge = text;
+  else if (tag === 'ERR' && text.startsWith('not paired')) notice('Your ESP32 is not paired with the robot\'s ESP32 yet. Power both boards (same PAIR_KEY) and wait a few seconds.');
+  renderLink();
+}
+let lastTextEl = null;                     // for '+' continuation packets
 function onLine(raw) {
   raw = raw.trim(); if (!raw) return;
+  if (raw[0] === '#') return onBridgeNotice(raw);
   let data = raw;
   if ($('modeSel').value === 'rylr') {
     if (!raw.startsWith('+RCV=')) return;          // +OK / +ERR replies of the module itself
@@ -123,10 +136,11 @@ function onLine(raw) {
   S.lastRx = Date.now();
   const type = body[0], text = body.slice(2);
   if (type === 'S') { S.status = parseStatus(body); S.statusAt = Date.now(); renderStatus(); }
-  else if (type === 'C') onCaption(text);
-  else if (type === 'R') addMsg('chat', 'bot', text);
-  else if (type === 'A') onAlert(text);
+  else if (type === 'C') lastTextEl = onCaption(text);
+  else if (type === 'R') lastTextEl = addMsg('chat', 'bot', text);
+  else if (type === 'A') lastTextEl = onAlert(text);
   else if (type === 'K') onAck(text);
+  else if (type === '+' && lastTextEl) appendText(lastTextEl, text);
   renderLink();
 }
 
@@ -135,7 +149,7 @@ function addMsg(box, cls, text, t) {
   const log = $(box);
   if (log.firstElementChild && log.firstElementChild.classList.contains('muted')) log.innerHTML = '';
   const el = document.createElement('div'); el.className = 'msg ' + cls;
-  el.innerHTML = esc(text) + `<time>${fmtT(t || Date.now())}</time>`;
+  el.innerHTML = `<span class="txt">${esc(text)}</span><time>${fmtT(t || Date.now())}</time>`;
   log.appendChild(el); while (log.children.length > 60) log.removeChild(log.firstChild);
   log.scrollTop = log.scrollHeight; return el;
 }
@@ -151,7 +165,7 @@ function sendCommand(text) {
   $('cmdText').value = '';
 }
 function sendStop() {
-  if (!R.port) { notice('Connect the radio first: STOP travels over LoRa.'); return; }
+  if (!R.port) { notice('Connect the radio first: STOP travels over the radio link.'); return; }
   enqueue('X', true);
   addMsg('chat', 'me', 'STOP · sending…');
   clearTimeout(stopRetry);
@@ -168,18 +182,24 @@ function onAck(text) {
     pendingMsg = null;
   }
 }
+function appendText(els, more) {           // add a continuation packet to the text node(s) of the last message
+  for (const el of [].concat(els)) { const t = el.querySelector('span.txt'); if (t) t.textContent += ' ' + more; }
+}
 function onCaption(text) {
-  $('caption').innerHTML = esc(text) + `<time>${fmtT(Date.now())}</time>`;
-  const el = document.createElement('div'); el.className = 'msg'; el.innerHTML = esc(text) + `<time>${fmtT(Date.now())}</time>`;
+  const body = `<span class="txt">${esc(text)}</span><time>${fmtT(Date.now())}</time>`;
+  $('caption').innerHTML = body;
+  const el = document.createElement('div'); el.className = 'msg'; el.innerHTML = body;
   $('captions').prepend(el); while ($('captions').children.length > 8) $('captions').removeChild($('captions').lastChild);
+  return [$('caption'), el];
 }
 function onAlert(text) {
   const lvl = { I: 'INFO', W: 'WARNING', C: 'CRITICAL' }[text[0]] || 'INFO';
   const box = $('alerts');
   if (box.firstElementChild && box.firstElementChild.classList.contains('muted')) box.innerHTML = '';
   const el = document.createElement('div'); el.className = 'alert ' + lvl;
-  el.innerHTML = `<time>${fmtT(Date.now())}</time><b>${lvl}</b><br>${esc(text.slice(2))}`;
+  el.innerHTML = `<time>${fmtT(Date.now())}</time><b>${lvl}</b><br><span class="txt">${esc(text.slice(2))}</span>`;
   box.prepend(el); while (box.children.length > 40) box.removeChild(box.lastChild);
+  return el;
 }
 const pill = (cls, t) => `<span class="pill ${cls}">${esc(t)}</span>`;
 function renderStatus() {
@@ -202,10 +222,11 @@ function renderStatus() {
 function renderLink() {
   if (!R.port) return;
   const a = S.lastRx ? Math.round((Date.now() - S.lastRx) / 1000) : null;
-  $('conn').textContent = a === null ? 'radio connected · nothing heard from the robot yet'
-    : `robot heard ${a} s ago` + (S.rssi !== null && Number.isFinite(S.rssi) ? ` · RSSI ${S.rssi} dBm` : '');
+  $('conn').textContent = (a === null ? 'radio connected · nothing heard from the robot yet' : `robot heard ${a} s ago`)
+    + (S.rssi !== null && Number.isFinite(S.rssi) ? ` · signal ${S.rssi} dBm` : '') + (S.link === 'lost' ? ' · link lost' : '');
   $('statusAge').textContent = S.statusAt ? `status ${Math.round((Date.now() - S.statusAt) / 1000)} s old` : '';
-  $('linkInfo').textContent = a !== null && a > 45 ? 'robot silent: out of range or off?' : '';
+  $('linkInfo').textContent = a !== null && a > 45 ? 'robot silent: out of range or off?'
+    : S.pairedWith ? 'paired with ' + S.pairedWith : '';
 }
 setInterval(renderLink, 1000);
 
@@ -222,6 +243,6 @@ for (const [id, key] of [['baudSel', 'baud'], ['modeSel', 'mode'], ['addrIn', 'a
   el.addEventListener('change', () => { setLS(key, el.value); if (key === 'mapUrl') $('mapLink').href = el.value; });
 }
 $('mapLink').href = $('mapUrlIn').value;
-if (!('serial' in navigator)) notice('To reach the robot, open this page in <b>Chrome or Edge</b> on a computer with the LoRa radio plugged in (Web Serial). Other browsers can only view it.');
+if (!('serial' in navigator)) notice('To reach the robot, open this page in <b>Chrome or Edge</b> on a computer with the ESP32 radio plugged in (Web Serial). Other browsers can only view it.');
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 window.addEventListener('load', () => sttSetup());   // stt.js loads after this file
