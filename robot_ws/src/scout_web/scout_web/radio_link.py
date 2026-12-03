@@ -25,6 +25,8 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
     D          ask the VLM for a caption now (/vlm/trigger)
     ?          send a status line now
     E <Y|N|?>  answer the explore question (Y = start exploring, N = not yet, ? = ask me again)
+    M <H|A>    mode: H = human monitoring (always allowed), A = autonomous (a motion command: refused while locked)
+    Z RESET    start a new, empty map (/rtabmap/reset); the old database file is copied first (rtabmap.db.pre_reset_*)
 
 EXPLORE: "yes" only sets the latched /explore/approved flag (goal_mux then accepts frontier-explore goals).
 It never touches either motor lock: while they are on, no explore goal can move the robot.
@@ -47,6 +49,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
+from std_srvs.srv import Empty as EmptySrv
 
 from scout_web.command_filter import MotionGuard, clean_text
 import fcntl
@@ -87,6 +90,7 @@ class RadioLink(Node):
         p('explore_repeat_s', 30.0, ro)        # repeat the question while unanswered
         p('explore_reask_s', 0.0, ro)          # after "not yet": ask again after this long (0 = only on request)
         p('web_port', 8080, ro)                # web_console port probed for the N (network) status token
+        p('rtabmap_db', '/root/.ros/rtabmap.db', ro)   # copied before a map reset
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
         self.guard = MotionGuard(bool(g('allow_motion_commands')))
@@ -114,6 +118,8 @@ class RadioLink(Node):
             self.create_subscription(AlertMsg, '/alerts', self.on_alert, 10)
         self.query_pub = self.create_publisher(String, '/user_query', 10)
         self.trigger_pub = self.create_publisher(Empty, '/vlm/trigger', 10)
+        self.reset_cli = self.create_client(EmptySrv, '/rtabmap/reset')
+        self.last_reset = 0.0
         self.explore_pub = self.create_publisher(Bool, '/explore/approved', LATCHED)
         self.explore_state_pub = self.create_publisher(String, '/explore/state', LATCHED)
         self._set_explore(self.explore, log=False)
@@ -280,12 +286,49 @@ class RadioLink(Node):
                 self._set_explore('N')          # STOP also withdraws the explore approval
         elif cmd == 'E':
             self.on_explore_answer(arg)
+        elif cmd == 'M':
+            m = arg.strip().upper()[:1]
+            if m not in ('H', 'A'):
+                return
+            self.on_packet_text('switch to human monitoring mode' if m == 'H' else 'switch to autonomous mode')
+        elif cmd == 'Z':
+            if arg.strip().upper() == 'RESET':
+                self.reset_map()
         elif cmd == 'D':
             self.trigger_pub.publish(Empty())
             self.send('K ok describe')
         elif cmd == '?':
             self.send_status()
         elif cmd == 'Q':
+            self.on_packet_text(arg)
+
+    def reset_map(self):
+        now = time.monotonic()
+        if now - self.last_reset < 10.0:
+            self.send('K no map reset already asked less than 10 s ago')
+            return
+        if not self.reset_cli.service_is_ready():
+            self.send('K no map reset: RTAB-Map is not running')
+            return
+        self.last_reset = now
+        db = str(self.g('rtabmap_db'))
+        backup = ''
+        if os.path.isfile(db):
+            backup = f'{db}.pre_reset_{time.strftime("%Y%m%d_%H%M%S")}'
+            try:
+                import shutil
+                shutil.copy2(db, backup)
+            except OSError as exc:
+                self.get_logger().error(f'map reset refused: could not back up {db}: {exc}')
+                self.send('K no map reset: could not back up the old map')
+                return
+        self.get_logger().warn(f'operator reset the map (old database copied to {backup or "nothing: no file"})')
+        self.reset_cli.call_async(EmptySrv.Request())
+        self.send('K ok map reset')
+        self.send_text('R', 'Map reset: Scout starts a new, empty map.' + (' The old map file was kept on the robot.' if backup else ''))
+
+    def on_packet_text(self, arg: str):
+        if True:
             text = clean_text(arg)
             if not text:
                 return

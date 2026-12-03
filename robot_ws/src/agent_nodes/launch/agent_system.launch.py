@@ -41,7 +41,7 @@ def generate_launch_description():
              output="screen", parameters=[common],
              remappings=action_remap("navigate_to_pose", "/agent/navigate_to_pose")),
         Node(package="agent_nodes", executable="query_node", name="query_node",
-             output="screen", parameters=[{"map_frame": map_frame, "base_frame": "base_link"}],
+             output="screen", parameters=[{"map_frame": map_frame, "base_frame": "base_link", "initial_mode": mode}],
              remappings=action_remap("navigate_to_pose", "/operator/navigate_to_pose")),
         Node(package="agent_nodes", executable="alert_node", name="alert_node",
              output="screen", parameters=[{"initial_mode": mode}]),

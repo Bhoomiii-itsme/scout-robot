@@ -227,3 +227,14 @@ a.ghost { text-decoration: none; display: inline-block; }
 .seg button[aria-pressed="true"], .tools button[aria-pressed="true"] { background: var(--olive); color: #fff; }
 .heightbar i { background: linear-gradient(90deg, #4666DD 0%, #37A8FA 12.5%, #18DEC0 25%, #59FB73 37.5%, #AFFA37 50%, #EBD339 62.5%, #FE962B 75%, #EA4E0D 87.5%, #B71D02 100%) !important; }
 .heightbar[hidden] { display: none; }
+
+/* ---------- operator site: Wi-Fi map card, mode switch, reset */
+.views .viewpair { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); align-items: start; }
+@media (max-width: 900px) { .views .viewpair { grid-template-columns: 1fr; } }
+.mapwrap.small { height: min(56vh, 520px); min-height: 280px; }
+.views h3 { margin-top: 12px; }
+.modebar { display: flex; gap: 10px; align-items: center; margin: -2px 0 10px; flex-wrap: wrap; }
+.ghost.danger { color: var(--brick); border-color: #e7c3b8; }
+.ghost.danger:hover { background: var(--brick-lt); }
+.primary.danger { background: var(--brick); }
+#resetDlg { max-width: 380px; } #resetDlg h2 { margin-top: 0; }

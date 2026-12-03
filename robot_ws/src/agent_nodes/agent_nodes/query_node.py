@@ -118,6 +118,7 @@ class QueryNode(Node):
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("override_delay_s", 0.3)
         self.declare_parameter("mode_republish_s", 2.0)  # 0 = off
+        self.declare_parameter("initial_mode", "HUMAN_MONITORING")
 
         self._standoff_m = float(self.get_parameter("standoff_m").value)
         self._map_frame = self.get_parameter("map_frame").value
@@ -128,7 +129,8 @@ class QueryNode(Node):
         self._parser = IntentParser(llm_parser)
         self._memory = ObjectMemory()
         self._awaiting_scan = False
-        self._mode: Optional[str] = None  # last mode the OPERATOR chose
+        # last mode the OPERATOR chose; starts at the launch's initial mode so /agent_mode is known from boot
+        self._mode: Optional[str] = str(self.get_parameter("initial_mode").value) or None
         self._recent_alerts: Deque[str] = deque(maxlen=3)
 
         # Operator goal state.

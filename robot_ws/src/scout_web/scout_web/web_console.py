@@ -608,7 +608,7 @@ class WebConsole(Node):
 
 # ====================================================================== HTTP
 # Read-only URLs the operator site (another origin) may load with fetch(): ping, map and camera views.
-CORS_PATHS = ('/api/ping', '/map.png', '/map_color.png', '/image/depth.jpg', '/image/color.jpg')
+CORS_PATHS = ('/api/ping', '/api/state', '/map.png', '/map_color.png', '/image/depth.jpg', '/image/color.jpg')
 
 def make_handler(node: WebConsole, hub: Hub, static_dir: str):
     pin = str(node.g('access_pin') or '')
@@ -672,6 +672,7 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
                 jpg = hub.img_jpg[kind]
                 return self._send(200, jpg, 'image/jpeg') if jpg else self._send(204, b'', 'image/jpeg')
             if path == '/api/state':
+                hub.last_client_activity = time.monotonic()   # the operator site polls this instead of /events
                 return self._json(200, hub.snapshot())
             if path == '/':
                 path = '/index.html'

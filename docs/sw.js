@@ -1,7 +1,7 @@
 /* Offline cache: after one visit with internet, the operator site (and the 41 MB offline voice model)
    loads without any network. Bump VERSION when files change. */
-const VERSION = 'scout-op-v3';
-const FILES = ['./', 'index.html', 'operator.js', 'stt.js', 'style.css', 'manifest.webmanifest', 'icon.svg',
+const VERSION = 'scout-op-v4';
+const FILES = ['./', 'index.html', 'operator.js', 'wifiview.js', 'stt.js', 'style.css', 'manifest.webmanifest', 'icon.svg',
   'vosk/vosk.js', 'vosk/model.tar.gz'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

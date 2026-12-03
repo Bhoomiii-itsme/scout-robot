@@ -55,6 +55,7 @@
       <a class="ghost" id="mapLink" target="_blank" rel="noopener" hidden>Full map view (testing) ↗</a>
     </div>
     <p class="muted small" id="netInfo"></p>
+    <p class="hint" id="radioHint">Status, the "Start exploring?" question and commands come over the ESP-NOW radio: press <b>Connect radio</b> (Chrome or Edge).</p>
     <details class="sttopts" id="radioOpts">
       <summary>Radio settings</summary>
       <label>Baud <select id="baudSel"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option selected>115200</option></select></label>
@@ -83,6 +84,7 @@
       <button class="chip" data-cmd="any hazards?">Any hazards?</button>
       <button class="chip" data-cmd="what have you observed?">Status report</button>
       <button class="chip" data-cmd="switch to human monitoring mode">Human mode</button>
+      <button class="chip" data-cmd="switch to autonomous mode">Autonomous mode</button>
     </div>
     <label class="toggle"><input type="checkbox" id="autoSend" checked> Send when I release</label>
     <details class="sttopts">
@@ -96,14 +98,54 @@
   </section>
 
   <section class="card views" id="viewCard" hidden>
-    <div class="cardhead"><h2>Map and depth <span class="tag">testing</span></h2><span class="muted" id="viewSrc"></span></div>
+    <div class="cardhead"><h2>Map and depth <span class="tag">Wi-Fi</span></h2><span class="muted" id="viewSrc"></span></div>
     <div class="viewpair">
-      <figure><div class="imgwrap mapimg"><img id="viewMap" alt="Map from the robot"><span class="muted" id="viewMapNone">no map yet</span></div>
-        <figcaption class="muted">Map (top = +y). Wall = dark olive, free = cream, unknown = sand.</figcaption></figure>
-      <figure><div class="imgwrap"><img id="viewDepth" alt="Depth camera"><span class="muted" id="viewDepthNone">no depth image yet</span></div>
-        <figcaption class="muted">Depth: red = near, blue = far, grey = no reading.</figcaption></figure>
+      <div>
+        <div class="cardhead">
+          <span class="muted" id="wMapInfo">waiting for the map</span>
+          <div class="tools">
+            <span class="seg">
+              <button class="ghost" data-wmapmode="plain" title="Free / wall / unknown only">Plain</button>
+              <button class="ghost" data-wmapmode="height" title="Obstacles coloured by height above the floor">Height</button>
+              <button class="ghost" data-wmapmode="photo" title="The camera's colours, seen from above">Photo</button>
+            </span>
+            <button class="ghost" id="wFollow" aria-pressed="true">Follow robot</button>
+            <button class="ghost" id="wFit">Fit</button>
+            <button class="ghost danger" id="resetMapBtn" title="Start a new, empty map (asks first)">Reset map</button>
+          </div>
+        </div>
+        <div class="mapwrap small"><canvas id="wMap"></canvas><div class="maphover" id="wHover"></div></div>
+        <div class="legend"><span><i class="sw free"></i>free</span><span><i class="sw occ"></i>wall</span><span><i class="sw maybe"></i>maybe</span><span><i class="sw unk"></i>unknown</span><span><i class="sw bot"></i>Scout</span><span><i class="sw trail"></i>path</span></div>
+        <div class="depthbar heightbar" id="wHeightBar"><span>floor</span><div class="scale"><i></i><div class="ticks" id="wHeightTicks"></div></div><span>high</span></div>
+        <div class="muted small" id="wMapColorInfo"></div>
+      </div>
+      <div>
+        <div class="cardhead">
+          <span class="muted" id="wDepthInfo"></span>
+          <div class="tools">
+            <button class="ghost" id="wDepthBtn" aria-pressed="true">Depth</button>
+            <button class="ghost" id="wColorBtn" aria-pressed="false">Colour</button>
+            <button class="ghost" id="wPalBtn">Olive colours</button>
+          </div>
+        </div>
+        <div class="imgwrap"><img id="viewDepth" alt="Depth camera"><span class="muted" id="viewDepthNone">waiting for images…</span></div>
+        <div class="depthbar" id="wDepthBar"><span>near</span><div class="scale"><i></i><div class="ticks" id="wDepthTicks"></div></div><span>far</span></div>
+        <div class="depthkey muted small"><i class="sw none"></i> grey = no reading</div>
+        <h3>Robot details</h3>
+        <dl class="kv" id="wKv"></dl>
+        <div class="fresh" id="wFresh"></div>
+        <div class="objects" id="wObjects"></div>
+      </div>
     </div>
   </section>
+
+  <dialog id="resetDlg">
+    <form method="dialog">
+      <h2>Reset the map?</h2>
+      <p>Scout forgets the current map and starts a new, empty one. A copy of the old map file is kept on the robot.</p>
+      <menu><button value="cancel" class="ghost">Cancel</button> <button value="ok" class="primary danger">Reset map</button></menu>
+    </form>
+  </dialog>
 
   <section class="card vlm">
     <div class="cardhead"><h2>What Scout sees</h2><button class="ghost" id="describeBtn" disabled>Describe now</button></div>
@@ -113,6 +155,13 @@
 
   <section class="card status">
     <div class="cardhead"><h2>Robot status</h2><span class="muted" id="statusAge"></span></div>
+    <div class="modebar">
+      <span class="muted">Mode</span>
+      <span class="seg">
+        <button class="ghost" id="modeHuman" title="Scout only watches and reports">Human monitoring</button>
+        <button class="ghost" id="modeAuto" title="Scout picks its own goals (refused while the motors are locked)">Autonomous</button>
+      </span>
+    </div>
     <dl class="kv" id="kv"><dt>Status</dt><dd class="muted">no status received yet</dd></dl>
   </section>
 
@@ -123,6 +172,7 @@
 </main>
 
 <script src="operator.js"></script>
+<script src="wifiview.js"></script>
 <script src="stt.js"></script>
 </body>
 </html>

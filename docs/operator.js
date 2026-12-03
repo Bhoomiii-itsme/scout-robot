@@ -53,7 +53,7 @@ async function connectRadio() {
     await port.open({ baudRate: Number($('baudSel').value) });
     R.port = port;
     R.writer = port.writable.getWriter();
-    $('connectBtn').textContent = 'Disconnect';
+    $('connectBtn').textContent = 'Disconnect'; $('radioHint').hidden = true;
     $('pingBtn').disabled = false; $('describeBtn').disabled = false;
     $('conn').textContent = 'radio connected · waiting for the robot';
     if ($('modeSel').value === 'rylr') await rawWrite('AT\r\n');
@@ -69,7 +69,7 @@ async function disconnectRadio() {
   try { if (R.reader) await R.reader.cancel(); } catch (e) { /* ignore */ }
   try { R.writer.releaseLock(); } catch (e) { /* ignore */ }
   try { await p.close(); } catch (e) { /* ignore */ }
-  $('connectBtn').textContent = 'Connect radio'; $('pingBtn').disabled = true; $('describeBtn').disabled = true;
+  $('connectBtn').textContent = 'Connect radio'; $('radioHint').hidden = false; $('pingBtn').disabled = true; $('describeBtn').disabled = true;
   $('conn').textContent = 'radio not connected';
 }
 async function readLoop(port) {
@@ -170,6 +170,13 @@ function sendCommand(text) {
   enqueue('Q ' + text);
   $('cmdText').value = '';
 }
+function sendAction(body, label) {        // a button that sends a radio command; the robot's K reply ticks it
+  if (!R.port) { notice('Connect the radio first: this travels over the ESP-NOW link.'); return false; }
+  pendingMsg = addMsg('chat', 'me', label + ' · sending…');
+  pendingMsg.dataset.text = label;
+  enqueue(body);
+  return true;
+}
 function sendStop() {
   if (!R.port) { notice('Connect the radio first: STOP travels over the radio link.'); return; }
   enqueue('X', true);
@@ -216,6 +223,9 @@ function renderStatus() {
   const sb = $('safetyBadge');
   sb.textContent = 'SAFETY ' + (s.safety || '?'); sb.className = 'badge ' + (s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? '' : 'warn');
   $('modeBadge').textContent = s.mode || 'MODE ?';
+  $('modeHuman').setAttribute('aria-pressed', String(s.mode === 'HUMAN MONITORING'));
+  $('modeAuto').setAttribute('aria-pressed', String(s.mode === 'AUTONOMOUS'));
+  $('modeAuto').title = s.locked ? 'Refused while the motors are locked' : 'Scout picks its own goals';
   renderExplore(); netFromStatus();
   const p = s.pose;
   $('kv').innerHTML = [
@@ -299,7 +309,7 @@ function renderExplore() {
 /* ------------------------------------------------------------ map + depth view (testing, needs a network to the robot)
    The robot reports where its map server answers (status token N). This page only shows the view when it can
    actually load from there; on a radio-only link (no Wi-Fi) the card stays hidden. */
-const V = { base: null, timer: null, probing: false, fails: 0, lastProbe: 0, urls: {} };
+const V = { base: null, probing: false, lastProbe: 0 };
 function viewCandidates() {
   const out = [], net = (S.status && S.status.net) || [];
   for (const ip of net) out.push(`https://${ip}:8443`, `http://${ip}:8080`);
@@ -327,39 +337,20 @@ async function viewProbe(force) {
   } finally { V.probing = false; }
 }
 function viewOn(base) {
-  V.base = base; V.fails = 0;
+  V.base = base;
   $('viewCard').hidden = false; $('viewSrc').textContent = 'from ' + new URL(base).host;
   $('mapLink').href = base + '/'; $('mapLink').hidden = false;
   $('netInfo').textContent = '';
-  clearInterval(V.timer); V.tick = 0; V.timer = setInterval(viewRefresh, 1500); viewRefresh();
+  if (typeof WV !== 'undefined') WV.start(base);
 }
 function viewOff(why, cands) {
-  V.base = null; clearInterval(V.timer); V.timer = null;
+  V.base = null; if (typeof WV !== 'undefined') WV.stop();
   $('viewCard').hidden = true; $('mapLink').hidden = true;
   let net = (S.status && S.status.net) || [];
   if (!net.length && !S.status) { try { net = [new URL($('mapUrlIn').value).hostname]; } catch (e) { /* bad URL */ } }
   $('netInfo').innerHTML = why === 'unreachable' && net.length
     ? `The robot's map server is on ${esc(net.join(', '))}, but this browser can't reach it (another network, or its certificate not accepted yet: open <a href="https://${esc(net[0])}:8443/" target="_blank" rel="noopener">https://${esc(net[0])}:8443</a> once).`
     : '';
-}
-async function viewImg(path, img, none) {
-  const r = await localFetch(V.base + path, 4000);
-  if (r.status === 204) { img.classList.remove('on'); none.hidden = false; return; }
-  if (!r.ok) throw new Error(r.status);
-  const url = URL.createObjectURL(await r.blob());
-  img.onload = () => { if (V.urls[img.id]) URL.revokeObjectURL(V.urls[img.id]); V.urls[img.id] = url; };
-  img.src = url; img.classList.add('on'); none.hidden = true;
-}
-async function viewRefresh() {
-  if (!V.base || document.hidden || V.busy) return;
-  V.busy = true;
-  try {
-    await viewImg('/image/depth.jpg?p=rainbow', $('viewDepth'), $('viewDepthNone'));
-    if (V.tick++ % 4 === 0) await viewImg('/map.png?t=' + Date.now(), $('viewMap'), $('viewMapNone'));
-    V.fails = 0;
-  } catch (e) {
-    if (++V.fails >= 3) { viewOff('unreachable'); V.lastProbe = 0; }
-  } finally { V.busy = false; }
 }
 function netFromStatus() {
   const net = (S.status && S.status.net) || [];
@@ -376,6 +367,13 @@ $('askYes').addEventListener('click', () => answerExplore(true));
 $('askNo').addEventListener('click', () => answerExplore(false));
 $('askVoice').addEventListener('click', askVoice);
 $('exploreBtn').addEventListener('click', () => answerExplore(true));
+$('modeHuman').addEventListener('click', () => sendAction('M H', 'Switch to human monitoring mode'));
+$('modeAuto').addEventListener('click', () => sendAction('M A', 'Switch to autonomous mode'));
+$('resetMapBtn').addEventListener('click', () => {
+  if (!R.port) { notice('Connect the radio first: Reset map is sent over the ESP-NOW link.'); return; }
+  $('resetDlg').returnValue = ''; $('resetDlg').showModal();
+});
+$('resetDlg').addEventListener('close', () => { if ($('resetDlg').returnValue === 'ok') sendAction('Z RESET', 'Reset the map'); });
 $('stopBtn').addEventListener('click', sendStop);
 $('describeBtn').addEventListener('click', () => { enqueue('D'); $('describeBtn').textContent = 'Asked…'; setTimeout(() => { $('describeBtn').textContent = 'Describe now'; }, 3000); });
 $('cmdForm').addEventListener('submit', (e) => { e.preventDefault(); sendCommand($('cmdText').value); });
