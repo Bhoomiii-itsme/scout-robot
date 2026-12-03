@@ -336,7 +336,8 @@ function viewOn(base) {
 function viewOff(why, cands) {
   V.base = null; clearInterval(V.timer); V.timer = null;
   $('viewCard').hidden = true; $('mapLink').hidden = true;
-  const net = (S.status && S.status.net) || [];
+  let net = (S.status && S.status.net) || [];
+  if (!net.length && !S.status) { try { net = [new URL($('mapUrlIn').value).hostname]; } catch (e) { /* bad URL */ } }
   $('netInfo').innerHTML = why === 'unreachable' && net.length
     ? `The robot's map server is on ${esc(net.join(', '))}, but this browser can't reach it (another network, or its certificate not accepted yet: open <a href="https://${esc(net[0])}:8443/" target="_blank" rel="noopener">https://${esc(net[0])}:8443</a> once).`
     : '';
