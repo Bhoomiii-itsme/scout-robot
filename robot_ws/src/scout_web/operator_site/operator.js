@@ -32,6 +32,8 @@ function parseStatus(body) {
     else if (k === 'G') out.gate = { L: 'LOCKED', F: 'FORWARDING', S: 'STOPPED' }[v] || 'UNKNOWN';
     else if (k === 'F') out.safety = { O: 'OK', S: 'STOP' }[v] || 'UNKNOWN';
     else if (k === 'M') out.mode = { A: 'AUTONOMOUS', H: 'HUMAN MONITORING' }[v] || 'UNKNOWN';
+    else if (k === 'E') out.explore = { '-': 'NOT_READY', W: 'WAITING', Y: 'APPROVED', N: 'NOT_YET' }[v] || 'UNKNOWN';
+    else if (k === 'N') out.net = (v === '-' || !v) ? [] : v.split(',').filter((a) => /^[\d.]+$/.test(a));
     else if (k === 'P') { const p = v.split(',').map(Number); if (p.length === 3 && p.every(Number.isFinite)) out.pose = p; }
     else if (k === 'V') out.v = Number(v);
   }
@@ -140,6 +142,7 @@ function onLine(raw) {
   else if (type === 'R') lastTextEl = addMsg('chat', 'bot', text);
   else if (type === 'A') lastTextEl = onAlert(text);
   else if (type === 'K') onAck(text);
+  else if (type === 'P') askShow(text);
   else if (type === '+' && lastTextEl) appendText(lastTextEl, text);
   renderLink();
 }
@@ -159,6 +162,9 @@ function sendCommand(text) {
   if (!text) return;
   if (!R.port) { addMsg('chat', 'blocked', `"${text}" not sent: connect the radio first.`); return; }
   if (/^(stop|halt|freeze|abort)\b/i.test(text)) return sendStop();
+  const yn = yesNo(text);
+  if (yn && !$('askCard').hidden) { $('cmdText').value = ''; return answerExplore(yn === 'yes'); }   // spoken/typed answer to the question
+  if (/^(please )?(start|begin) (exploring|exploration|to explore)\b|^explore( the area)?( now)?$/i.test(text)) { $('cmdText').value = ''; return answerExplore(true); }
   pendingMsg = addMsg('chat', 'me', text + ' · sending…');
   pendingMsg.dataset.text = text;
   enqueue('Q ' + text);
@@ -175,6 +181,7 @@ function onAck(text) {
   const [ok, ...rest] = text.split(' '); const what = rest.join(' ');
   if (what === 'stop') { clearTimeout(stopRetry); addMsg('chat', 'bot', 'Stop received.'); return; }
   if (what === 'describe') return;
+  if (what === 'explore' || what === 'not yet') return;
   if (pendingMsg) {
     const t = pendingMsg.dataset.text;
     if (ok === 'ok') pendingMsg.innerHTML = esc(t) + ` ✓<time>${fmtT(Date.now())}</time>`;
@@ -209,6 +216,7 @@ function renderStatus() {
   const sb = $('safetyBadge');
   sb.textContent = 'SAFETY ' + (s.safety || '?'); sb.className = 'badge ' + (s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? '' : 'warn');
   $('modeBadge').textContent = s.mode || 'MODE ?';
+  renderExplore(); netFromStatus();
   const p = s.pose;
   $('kv').innerHTML = [
     ['Pose', p ? `x ${p[0].toFixed(2)} m, y ${p[1].toFixed(2)} m, ${p[2].toFixed(0)}° <span class="muted">(odom)</span>` : '<span class="muted">unknown</span>'],
@@ -217,6 +225,10 @@ function renderStatus() {
     ['Motion', s.locked ? pill('bad', 'locked: motion commands refused') : pill('warn', 'unlocked')],
     ['Safety', pill(s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? 'bad' : 'off', s.safety || '?')],
     ['Mode', esc(s.mode || '?')],
+    ['Exploring', pill(s.explore === 'APPROVED' ? (s.locked ? 'warn' : 'ok') : 'off',
+      { APPROVED: s.locked ? 'approved (motors locked: no motion)' : 'approved', WAITING: 'waiting for your answer',
+        NOT_YET: 'not yet', NOT_READY: 'robot starting up' }[s.explore] || '?')],
+    ['Map server', s.net && s.net.length ? esc(s.net.join(', ')) : '<span class="muted">none (no network)</span>'],
   ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 }
 function renderLink() {
@@ -230,9 +242,139 @@ function renderLink() {
 }
 setInterval(renderLink, 1000);
 
+/* ------------------------------------------------------------ explore question (asked by the robot at boot) */
+const ASK = { spokenAt: 0, listening: false };
+function yesNo(t) {
+  t = t.toLowerCase().replace(/[^a-z ]/g, ' ').trim();
+  if (/^(yes|yeah|yep|yup|sure|ok|okay|go|go ahead|start|start exploring|do it|affirmative)\b/.test(t)) return 'yes';
+  if (/^(no|nope|not yet|wait|later|don t|do not|negative|cancel)\b/.test(t)) return 'no';
+  return null;
+}
+function askShow(text) {
+  $('askText').textContent = text || 'Scout is ready. Start exploring the area now?';
+  const first = $('askCard').hidden;
+  $('askCard').hidden = false;
+  const s = S.status || {};
+  $('askLock').textContent = s.locked === false ? '' : 'Motors are locked: "Start" lets Scout explore once they are unlocked on the robot. It does not unlock them.';
+  if (first) { addMsg('chat', 'bot', $('askText').textContent); if (document.hidden) document.title = '❓ Scout is asking'; }
+  if ($('askSpeak').checked && 'speechSynthesis' in window && Date.now() - ASK.spokenAt > 60000) {
+    ASK.spokenAt = Date.now();
+    const u = new SpeechSynthesisUtterance($('askText').textContent + ' Say yes or no.');
+    u.lang = $('langSel').value; speechSynthesis.cancel(); speechSynthesis.speak(u);
+  }
+}
+function askHide() { $('askCard').hidden = true; document.title = 'Scout operator'; askStopVoice(); }
+function answerExplore(yes) {
+  if (!R.port) { notice('Connect the radio first: the answer travels over the radio link.'); return; }
+  enqueue('E ' + (yes ? 'Y' : 'N'), true);
+  addMsg('chat', 'me', yes ? 'Start exploring' : 'Not yet');
+  askHide();
+}
+async function askVoice() {
+  if (ASK.listening) return askStopVoice();
+  const btn = $('askVoice');
+  if (typeof pttDown !== 'function' || $('ptt').disabled) { $('askHint').textContent = 'Voice is not available on this page; use the buttons.'; return; }
+  ASK.listening = true; btn.classList.add('listening'); btn.textContent = '🎤 Listening… say yes or no';
+  $('autoSendWas').value = $('autoSend').checked ? '1' : ''; $('autoSend').checked = true;   // pttUp -> sendCommand -> yesNo
+  await pttDown();
+  ASK.timer = setTimeout(askStopVoice, 4000);
+}
+async function askStopVoice() {
+  if (!ASK.listening) return;
+  ASK.listening = false; clearTimeout(ASK.timer);
+  const btn = $('askVoice'); btn.classList.remove('listening'); btn.textContent = '🎤 Answer by voice';
+  if (typeof pttUp === 'function') await pttUp();
+  $('autoSend').checked = !!$('autoSendWas').value;
+  if (!$('askCard').hidden) $('askHint').textContent = 'Did not catch a yes or no. Try again or use the buttons.';
+}
+function renderExplore() {
+  const e = (S.status || {}).explore;
+  if (e === 'WAITING') askShow($('askText').textContent);
+  else if (!$('askCard').hidden && e && e !== 'WAITING') askHide();
+  $('exploreBtn').hidden = !(e === 'NOT_YET');
+  if (!$('askCard').hidden) $('askLock').textContent = (S.status || {}).locked === false ? ''
+    : 'Motors are locked: "Start" lets Scout explore once they are unlocked on the robot. It does not unlock them.';
+}
+
+/* ------------------------------------------------------------ map + depth view (testing, needs a network to the robot)
+   The robot reports where its map server answers (status token N). This page only shows the view when it can
+   actually load from there; on a radio-only link (no Wi-Fi) the card stays hidden. */
+const V = { base: null, timer: null, probing: false, fails: 0, lastProbe: 0, urls: {} };
+function viewCandidates() {
+  const out = [], net = (S.status && S.status.net) || [];
+  for (const ip of net) out.push(`https://${ip}:8443`, `http://${ip}:8080`);
+  if (!S.status || !R.port || net.length) {      // the configured URL too, unless the robot says it has no network
+    try { const u = new URL($('mapUrlIn').value); out.push(u.origin); } catch (e) { /* bad URL */ }
+  }
+  return [...new Set(out)];
+}
+async function localFetch(url, ms) {
+  const opts = { cache: 'no-store', mode: 'cors', signal: AbortSignal.timeout(ms || 2500) };
+  try { return await fetch(url, { ...opts, targetAddressSpace: 'local' }); }   // Chrome Local Network Access
+  catch (e) { if (e.name === 'TypeError' && /enum|targetAddressSpace|AddressSpace/i.test(e.message)) return fetch(url, opts); throw e; }
+}
+async function viewProbe(force) {
+  if (V.probing || (!force && Date.now() - V.lastProbe < 15000)) return;
+  V.probing = true; V.lastProbe = Date.now();
+  try {
+    const cands = viewCandidates();
+    if (!cands.length) return viewOff(S.status && S.status.net && !S.status.net.length ? 'none' : '');
+    if (V.base && cands.includes(V.base)) return;                     // still fine (the refresh loop checks it)
+    for (const base of cands) {
+      try { const r = await localFetch(base + '/api/ping'); if (r.ok) return viewOn(base); } catch (e) { /* next */ }
+    }
+    viewOff('unreachable', cands);
+  } finally { V.probing = false; }
+}
+function viewOn(base) {
+  V.base = base; V.fails = 0;
+  $('viewCard').hidden = false; $('viewSrc').textContent = 'from ' + new URL(base).host;
+  $('mapLink').href = base + '/'; $('mapLink').hidden = false;
+  $('netInfo').textContent = '';
+  clearInterval(V.timer); V.tick = 0; V.timer = setInterval(viewRefresh, 1500); viewRefresh();
+}
+function viewOff(why, cands) {
+  V.base = null; clearInterval(V.timer); V.timer = null;
+  $('viewCard').hidden = true; $('mapLink').hidden = true;
+  const net = (S.status && S.status.net) || [];
+  $('netInfo').innerHTML = why === 'unreachable' && net.length
+    ? `The robot's map server is on ${esc(net.join(', '))}, but this browser can't reach it (another network, or its certificate not accepted yet: open <a href="https://${esc(net[0])}:8443/" target="_blank" rel="noopener">https://${esc(net[0])}:8443</a> once).`
+    : '';
+}
+async function viewImg(path, img, none) {
+  const r = await localFetch(V.base + path, 4000);
+  if (r.status === 204) { img.classList.remove('on'); none.hidden = false; return; }
+  if (!r.ok) throw new Error(r.status);
+  const url = URL.createObjectURL(await r.blob());
+  img.onload = () => { if (V.urls[img.id]) URL.revokeObjectURL(V.urls[img.id]); V.urls[img.id] = url; };
+  img.src = url; img.classList.add('on'); none.hidden = true;
+}
+async function viewRefresh() {
+  if (!V.base || document.hidden || V.busy) return;
+  V.busy = true;
+  try {
+    await viewImg('/image/depth.jpg?p=rainbow', $('viewDepth'), $('viewDepthNone'));
+    if (V.tick++ % 4 === 0) await viewImg('/map.png?t=' + Date.now(), $('viewMap'), $('viewMapNone'));
+    V.fails = 0;
+  } catch (e) {
+    if (++V.fails >= 3) { viewOff('unreachable'); V.lastProbe = 0; }
+  } finally { V.busy = false; }
+}
+function netFromStatus() {
+  const net = (S.status && S.status.net) || [];
+  if (S.status && R.port && !net.length) { if (V.base || !$('viewCard').hidden) viewOff('none'); return; }
+  if (V.base && !viewCandidates().includes(V.base)) viewOff('');
+  viewProbe(!V.base && Date.now() - V.lastProbe > 3000);
+}
+setInterval(() => viewProbe(false), 5000);
+
 /* ------------------------------------------------------------ wiring */
 $('connectBtn').addEventListener('click', connectRadio);
 $('pingBtn').addEventListener('click', () => enqueue('?'));
+$('askYes').addEventListener('click', () => answerExplore(true));
+$('askNo').addEventListener('click', () => answerExplore(false));
+$('askVoice').addEventListener('click', askVoice);
+$('exploreBtn').addEventListener('click', () => answerExplore(true));
 $('stopBtn').addEventListener('click', sendStop);
 $('describeBtn').addEventListener('click', () => { enqueue('D'); $('describeBtn').textContent = 'Asked…'; setTimeout(() => { $('describeBtn').textContent = 'Describe now'; }, 3000); });
 $('cmdForm').addEventListener('submit', (e) => { e.preventDefault(); sendCommand($('cmdText').value); });
@@ -240,9 +382,10 @@ document.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', ()
 $('clearAlerts').addEventListener('click', () => { $('alerts').innerHTML = '<span class="muted">No alerts.</span>'; });
 for (const [id, key] of [['baudSel', 'baud'], ['modeSel', 'mode'], ['addrIn', 'addr'], ['pinIn', 'pin'], ['gapIn', 'gap'], ['mapUrlIn', 'mapUrl']]) {
   const el = $(id); const v = LS(key, null); if (v !== null) el.value = v;
-  el.addEventListener('change', () => { setLS(key, el.value); if (key === 'mapUrl') $('mapLink').href = el.value; });
+  el.addEventListener('change', () => { setLS(key, el.value); if (key === 'mapUrl') { V.base = null; viewProbe(true); } });
 }
-$('mapLink').href = $('mapUrlIn').value;
+{ const h = document.createElement('input'); h.type = 'hidden'; h.id = 'autoSendWas'; document.body.appendChild(h); }
+viewProbe(true);
 if (!('serial' in navigator)) notice('To reach the robot, open this page in <b>Chrome or Edge</b> on a computer with the ESP32 radio plugged in (Web Serial). Other browsers can only view it.');
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 window.addEventListener('load', () => sttSetup());   // stt.js loads after this file

@@ -32,6 +32,14 @@ Arguments
   vo_decimation:=2       rgbd_odometry Odom/ImageDecimation: features on a half-size image. With the full
                          stack + VLM, VO went 3.2 -> 7.5-8 Hz, inliers ~237 (3 Dec 2026). 1 = full size.
   vo_features:=600       rgbd_odometry Vis/MaxFeatures
+  odom_mode:=ekf         ekf = wheels + VO + gyro fused by the EKF (robot driving).
+                         handheld = robot/camera CARRIED by hand for mapping: wheels do not turn, so the
+                         EKF would see "not moving" and smear the map. VO alone owns odom->base_footprint
+                         (published on /odometry/filtered), auto-resets after it gets lost, no EKF.
+  grid_3d:=true          rtabmap Grid/3D: keep 3-D coloured points in the map cloud (/cloud_map has real
+                         heights + camera colours, used by the web map's colour views). /map is unchanged.
+  grid_raytracing:=false rtabmap Grid/RayTracing: mark the floor between the camera and obstacles as free.
+                         Works only with grid_3d:=false: 3-D ray tracing needs OctoMap, not in this build.
 """
 
 import datetime
@@ -92,6 +100,9 @@ def launch_setup(context):
     pkg = get_package_share_directory('robot_base')
     cfg = os.path.join(pkg, 'config')
     use_ekf = _true(context, 'use_ekf')
+    handheld = _arg(context, 'odom_mode') == 'handheld'
+    if handheld:
+        use_ekf = True          # keep the VO branch below; the EKF itself is skipped
     use_rtabmap = _true(context, 'use_rtabmap')
     motors_enabled = _true(context, 'motors_enabled')
     cam_fps = _arg(context, 'cam_fps')
@@ -114,7 +125,7 @@ def launch_setup(context):
             'serial_port': _arg(context, 'serial_port'),
             'track_width': float(_arg(context, 'track_width')),
             'motors_enabled': motors_enabled,
-            'publish_tf': not use_ekf,          # only one owner of odom->base_footprint
+            'publish_tf': not use_ekf,          # only one owner of odom->base_footprint (VO in handheld)
         }]))
 
     # 2. robot_state_publisher -- same URDF file as the script's rsp_params.yaml
@@ -145,8 +156,9 @@ def launch_setup(context):
             package='rtabmap_odom', executable='rgbd_odometry', name='rgbd_odometry',
             output='log',   # one INFO line per frame: to ~/.ros/log, not the screen (costs ~1 Hz of VO)
             parameters=[{
-                'frame_id': 'base_link',
-                'publish_tf': False,
+                'frame_id': 'base_footprint' if handheld else 'base_link',
+                'publish_tf': handheld,          # handheld: VO is the only odom source
+                **({'Odom/ResetCountdown': '1'} if handheld else {}),   # recover by itself after "lost"
                 'approx_sync': True,
                 'sync_queue_size': 10,
                 'Vis/MaxFeatures': _arg(context, 'vo_features'),
@@ -154,8 +166,10 @@ def launch_setup(context):
                 **vo_gpu,             # Task 7.2: see vo_gpu:= in the docstring
             }],
             remappings=[('rgb/image', RGB_TOPIC), ('depth/image', DEPTH_TOPIC),
-                        ('rgb/camera_info', INFO_TOPIC), ('odom', '/vo')])]))
+                        ('rgb/camera_info', INFO_TOPIC),
+                        ('odom', '/odometry/filtered' if handheld else '/vo')])]))
 
+    if use_ekf and not handheld:
         # 5. EKF -- script: ekf_node --params-file ekf.yaml -r odometry/filtered:=/odometry/filtered
         acts.append(TimerAction(period=T_EKF, actions=[Node(
             package='robot_localization', executable='ekf_node', name='ekf_filter_node', output='screen',
@@ -180,6 +194,8 @@ def launch_setup(context):
                 'Grid/RangeMax': '4',
                 'RGBD/LinearUpdate': '0.1',
                 'RGBD/AngularUpdate': '0.1',
+                'Grid/3D': 'true' if _true(context, 'grid_3d') else 'false',
+                'Grid/RayTracing': 'true' if _true(context, 'grid_raytracing') else 'false',
                 **rtabmap_gpu,
             }],
             remappings=[('rgb/image', RGB_TOPIC), ('depth/image', DEPTH_TOPIC),
@@ -203,5 +219,8 @@ def generate_launch_description():
         DeclareLaunchArgument('rtabmap_gpu', default_value='false'),
         DeclareLaunchArgument('vo_decimation', default_value='2'),
         DeclareLaunchArgument('vo_features', default_value='600'),
+        DeclareLaunchArgument('grid_3d', default_value='true'),
+        DeclareLaunchArgument('grid_raytracing', default_value='false'),
+        DeclareLaunchArgument('odom_mode', default_value='ekf', description='ekf | handheld (carried mapping)'),
         OpaqueFunction(function=preflight),
     ])

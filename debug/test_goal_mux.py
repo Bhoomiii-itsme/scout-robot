@@ -10,6 +10,7 @@ from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalRespons
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool
 
 S = {4: 'SUCCEEDED', 5: 'CANCELED', 6: 'ABORTED', -1: 'REJECTED', 0: 'PENDING'}
@@ -45,6 +46,8 @@ class Tester(Node):
         self.c = {s: ActionClient(self, NavigateToPose, f'/{s}/navigate_to_pose', callback_group=cb)
                   for s in ('operator', 'agent', 'explore')}
         self.stop = self.create_publisher(Bool, '/test_safety_stop', 10)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.explore_ok = self.create_publisher(Bool, '/test_explore_approved', latched)
 
     def send(self, src, x):
         g = NavigateToPose.Goal()
@@ -79,7 +82,8 @@ ex.add_node(fake); ex.add_node(t)
 threading.Thread(target=ex.spin, daemon=True).start()
 mux = subprocess.Popen(['ros2', 'run', 'agent_nodes', 'goal_mux', '--ros-args',
                         '-p', 'nav2_action:=/test_nav2/navigate_to_pose',
-                        '-p', 'safety_stop_topic:=/test_safety_stop'],
+                        '-p', 'safety_stop_topic:=/test_safety_stop',
+                        '-p', 'explore_approved_topic:=/test_explore_approved'],
                        stdout=open('/tmp/goal_mux_test.log', 'w'), stderr=subprocess.STDOUT)
 for c in t.c.values():
     c.wait_for_server(timeout_sec=15)
@@ -94,6 +98,10 @@ def check(name, cond):
 
 r = wait(t.send('agent', 1.0))
 check(f'agent goal forwarded and succeeds ({r}, nav2 got {fake.received})', r == 'SUCCEEDED' and fake.received == [1.0])
+
+e = t.send('explore', 1.5)
+check(f'explore rejected before the operator approved ({wait(e, 3)})', e['status'] == -1)
+t.explore_ok.publish(Bool(data=True)); time.sleep(1.0)
 
 fake.duration[2.0] = 30
 e = t.send('explore', 2.0); time.sleep(1.0)
@@ -125,6 +133,11 @@ for _ in range(3):
     t.stop.publish(Bool(data=False)); time.sleep(0.1)
 c = t.send('agent', 10.0)
 check(f'goals accepted again after stop clears ({wait(c)})', c['status'] == GoalStatus.STATUS_SUCCEEDED)
+
+fake.duration[11.0] = 30
+e = t.send('explore', 11.0); time.sleep(1.0)
+t.explore_ok.publish(Bool(data=False))
+check(f'withdrawn approval cancels the explore goal ({wait(e)})', e['status'] == GoalStatus.STATUS_ABORTED)
 
 mux.terminate(); mux.wait()
 print('nav2 received:', fake.received)

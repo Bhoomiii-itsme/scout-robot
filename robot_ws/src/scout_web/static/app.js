@@ -111,7 +111,13 @@ const pill = (cls, text) => `<span class="pill ${cls}">${esc(text)}</span>`;
 function renderState() {
   const s = S.state, cfg = s.config || {}, lock = s.lock || {}, age = s.age || {};
   document.body.classList.toggle('viewonly', !cfg.operator_panels);
-  if (cfg.depth_max_m) $('depthMax').textContent = `${cfg.depth_max_m} m`;
+  if (cfg.depth_max_m && cfg.depth_max_m !== IMG.ticksFor) depthTicks(cfg.depth_max_m);
+  if (cfg.height_max_m && cfg.height_max_m !== S.heightTicksFor) heightTicks(cfg.height_max_m);
+  const mc = s.map_color;
+  $('mapColorInfo').textContent = S.mapMode === 'plain' ? '' : !mc ? 'colour view: waiting for the 3-D map cloud…'
+    : mc.flat ? 'This map was started without 3-D points, so there are no heights. Start a new map to get them.'
+    : S.mapMode === 'photo' ? `top-down camera colours · ${mc.points.toLocaleString()} points`
+    : `obstacles coloured by height above the floor · ${mc.points.toLocaleString()} points`;
   const dp = s.depth;
   $('depthInfo').textContent = dp ? `centre ${dp.center_m === null ? 'no return' : dp.center_m.toFixed(2) + ' m'} · ${(dp.valid * 100).toFixed(0)}% pixels valid · ${dp.w}×${dp.h}` : '';
   // lock badge
@@ -169,20 +175,40 @@ function renderState() {
   }
   const m = s.map;
   if (m) {
-    $('mapInfo').textContent = `${(m.w * m.res).toFixed(1)} × ${(m.h * m.res).toFixed(1)} m · ${(m.res * 100).toFixed(0)} cm cells`;
-    if (m.version !== S.mapVer && !S.mapLoading && Date.now() - S.lastMapFetch > 2000) loadMap(m.version);
+    $('mapInfo').textContent = `${(m.w * m.res).toFixed(1)} × ${(m.h * m.res).toFixed(1)} m · free ${m.free_m2 ?? '?'} m² · walls ${m.occ_m2 ?? '?'} m² · ${(m.res * 100).toFixed(0)} cm cells`;
+    if (m.session !== S.mapSession) {   // a new map was started: forget the old picture, path and zoom
+      if (S.mapSession !== undefined) { S.mapImg = null; S.trail = []; S.fitted = false; S.mapVer = null; S.lastMapFetch = 0; }
+      S.mapSession = m.session;
+    }
+    const stale = m.version !== S.mapVer || (S.mapMode !== 'plain' && Date.now() - S.lastMapFetch > 3000);
+    if (stale && !S.mapLoading && Date.now() - S.lastMapFetch > 2000) loadMap(m.version);
   }
   drawMap();
 }
 
 /* ------------------------------------------------------------ map */
+S.mapMode = localStorage.getItem('scoutMapMode') || 'height';
+function setMapMode(mode) {
+  S.mapMode = mode; localStorage.setItem('scoutMapMode', mode);
+  document.querySelectorAll('[data-mapmode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mapmode === mode)));
+  $('heightBar').hidden = mode !== 'height';
+  S.mapVer = null; S.lastMapFetch = 0;
+  if (S.state.map && !S.mapLoading) loadMap(S.state.map.version);
+}
+function heightTicks(max) {
+  S.heightTicksFor = max;
+  const el = $('heightTicks'); el.innerHTML = '';
+  for (let m = 0; m <= max + 1e-6; m += 0.5) {
+    const t = document.createElement('span'); t.style.left = `${(m / max) * 100}%`; t.textContent = `${+m.toFixed(1)} m`; el.appendChild(t);
+  }
+}
 const cv = $('map'), ctx = cv.getContext('2d');
 function loadMap(ver) {
   S.mapLoading = true; S.lastMapFetch = Date.now();
   const img = new Image();
   img.onload = () => { S.mapImg = img; S.mapVer = ver; S.mapLoading = false; if (!S.fitted) fitMap(); drawMap(); };
   img.onerror = () => { S.mapLoading = false; };
-  img.src = '/map.png?v=' + ver;
+  img.src = S.mapMode === 'plain' ? '/map.png?v=' + ver : `/map_color.png?mode=${S.mapMode}&v=${ver}&t=${Date.now()}`;
 }
 function sizeCanvas() {
   const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
@@ -202,13 +228,13 @@ function fitMap() {
 function drawMap() {
   const d = sizeCanvas();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = '#E2DDC9'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = '#C4BA98'; ctx.fillRect(0, 0, cv.width, cv.height);   // = unknown colour of the map PNG
   const s = S.state, m = s.map, p = s.pose || {};
   const pose = p.map || (m ? null : p.odom);
   if (!S.view.s) S.view.s = 60 * d;
   if (S.follow && pose) { S.view.x = pose[0]; S.view.y = pose[1]; }
   // grid lines every metre
-  ctx.strokeStyle = 'rgba(66,77,28,.07)'; ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(66,77,28,.13)'; ctx.lineWidth = 1;
   const [x0, y1] = c2w(0, 0), [x1, y0] = c2w(cv.width, cv.height);
   for (let gx = Math.floor(x0); gx <= x1; gx++) { const [cx] = w2c(gx, 0); ctx.beginPath(); ctx.moveTo(cx, 0); ctx.lineTo(cx, cv.height); ctx.stroke(); }
   for (let gy = Math.floor(y0); gy <= y1; gy++) { const [, cy] = w2c(0, gy); ctx.beginPath(); ctx.moveTo(0, cy); ctx.lineTo(cv.width, cy); ctx.stroke(); }
@@ -269,17 +295,33 @@ function drawMap() {
     if (!S.follow) { const after = c2w(p[0], p[1]); S.view.x += before[0] - after[0]; S.view.y += before[1] - after[1]; }
     drawMap();
   }, { passive: false });
+  document.querySelectorAll('[data-mapmode]').forEach((b) => b.addEventListener('click', () => setMapMode(b.dataset.mapmode)));
+  setMapMode(S.mapMode);
   $('followBtn').addEventListener('click', () => { setFollow(!S.follow); drawMap(); });
   $('fitBtn').addEventListener('click', () => { setFollow(false); fitMap(); drawMap(); });
   window.addEventListener('resize', drawMap);
 })();
 
 /* ------------------------------------------------------------ depth / colour image (testing view) */
-const IMG = { kind: 'depth', busy: false };
+const IMG = { kind: 'depth', busy: false, pal: localStorage.getItem('scoutDepthPal') || 'rainbow', ticksFor: 0 };
+function depthTicks(max) {
+  IMG.ticksFor = max;
+  const step = max > 6 ? 2 : max > 2.5 ? 1 : 0.5, el = $('depthTicks');
+  el.innerHTML = '';
+  for (let m = 0; m <= max + 1e-6; m += step) {
+    const t = document.createElement('span');
+    t.style.left = `${(m / max) * 100}%`; t.textContent = `${+m.toFixed(1)} m`; el.appendChild(t);
+  }
+}
+function depthPal(pal) {
+  IMG.pal = pal; localStorage.setItem('scoutDepthPal', pal);
+  document.querySelector('.depthbar').classList.toggle('olive', pal === 'olive');
+  $('palBtn').textContent = pal === 'olive' ? 'Rainbow colours' : 'Olive colours';
+}
 function imgTick() {
   if (IMG.busy || document.hidden) return;
   IMG.busy = true;
-  fetch(`/image/${IMG.kind}.jpg`, { cache: 'no-store' }).then((r) => (r.status === 200 ? r.blob() : null)).then((b) => {
+  fetch(`/image/${IMG.kind}.jpg${IMG.kind === 'depth' ? '?p=' + IMG.pal : ''}`, { cache: 'no-store' }).then((r) => (r.status === 200 ? r.blob() : null)).then((b) => {
     const el = $('depthImg');
     if (b) {
       const old = el.src; el.src = URL.createObjectURL(b); if (old.startsWith('blob:')) URL.revokeObjectURL(old);
@@ -292,11 +334,14 @@ function imgKind(kind) {
   $('depthBtn').setAttribute('aria-pressed', String(kind === 'depth'));
   $('colorBtn').setAttribute('aria-pressed', String(kind === 'color'));
   document.querySelector('.depthbar').style.visibility = kind === 'depth' ? 'visible' : 'hidden';
+  $('palBtn').hidden = kind !== 'depth';
   $('depthImg').classList.remove('on'); $('depthWait').hidden = false;
   imgTick();
 }
 $('depthBtn').addEventListener('click', () => imgKind('depth'));
 $('colorBtn').addEventListener('click', () => imgKind('color'));
+$('palBtn').addEventListener('click', () => depthPal(IMG.pal === 'olive' ? 'rainbow' : 'olive'));
+depthPal(IMG.pal); depthTicks(4);
 setInterval(imgTick, 700);
 
 /* ------------------------------------------------------------ start */

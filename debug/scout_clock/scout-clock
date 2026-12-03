@@ -1,0 +1,29 @@
+#!/bin/sh
+# scout-clock: keep the Jetson clock sane without internet.
+#   restore      (boot)  set the clock to the latest of: now, PMIC RTC (rtc0), saved stamp
+#   save         (timer/shutdown) save the time to the stamp file and to rtc0
+#   set <epoch>  (from the laptop) set the clock to <epoch> UTC seconds, then save
+# The kernel reads rtc1 (tegra, no backup power) at boot, so rtc0 is read here instead.
+set -eu
+STAMP=/var/lib/scout-clock/stamp
+MIN=1764547200   # 2025-12-01; anything earlier is treated as an unset clock
+now() { date -u +%s; }
+rtc0() { d=$(cat /sys/class/rtc/rtc0/date 2>/dev/null) && t=$(cat /sys/class/rtc/rtc0/time 2>/dev/null) && date -u -d "$d $t" +%s 2>/dev/null || echo 0; }
+save() {
+  n=$(now); [ "$n" -ge "$MIN" ] || { echo "clock not set ($(date -u)), not saving"; return 0; }
+  mkdir -p "${STAMP%/*}"; echo "$n" > "$STAMP.tmp" && mv "$STAMP.tmp" "$STAMP"
+  hwclock -w -u -f /dev/rtc0 || true
+}
+case "${1:-}" in
+restore)
+  n=$(now); r=$(rtc0); s=$(cat "$STAMP" 2>/dev/null || echo 0)
+  case "$s" in ''|*[!0-9]*) s=0;; esac
+  b=$n; [ "$r" -gt "$b" ] && b=$r; [ "$s" -gt "$b" ] && b=$s
+  if [ "$b" -gt "$n" ]; then date -u -s "@$b" >/dev/null; echo "clock set to $(date) (rtc0=$r stamp=$s)"; else echo "clock kept: $(date)"; fi;;
+save) save;;
+set)
+  e="${2:-}"; case "$e" in ''|*[!0-9]*) echo "usage: scout-clock set <epoch>"; exit 2;; esac
+  [ "$e" -ge "$MIN" ] || { echo "refusing time before 2025-12"; exit 2; }
+  date -u -s "@$e" >/dev/null; save; date;;
+*) echo "usage: scout-clock restore|save|set <epoch>"; exit 2;;
+esac

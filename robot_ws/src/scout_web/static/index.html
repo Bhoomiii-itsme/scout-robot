@@ -31,15 +31,22 @@
       <h2>Map <span class="tag">testing</span></h2>
       <div class="tools">
         <span class="muted" id="mapInfo">waiting for /map</span>
+        <span class="seg" role="group" aria-label="Map colours">
+          <button class="ghost" data-mapmode="plain" title="Free / wall / unknown only">Plain</button>
+          <button class="ghost" data-mapmode="height" title="Obstacles coloured by height above the floor">Height</button>
+          <button class="ghost" data-mapmode="photo" title="The camera's colours, seen from above">Photo</button>
+        </span>
         <button class="ghost" id="followBtn" aria-pressed="true">Follow robot</button>
         <button class="ghost" id="fitBtn">Fit</button>
       </div>
     </div>
     <div class="mapwrap"><canvas id="map"></canvas><div class="maphover" id="mapHover"></div></div>
     <div class="legend">
-      <span><i class="sw free"></i>free</span><span><i class="sw occ"></i>obstacle</span>
-      <span><i class="sw unk"></i>unknown</span><span><i class="sw bot"></i>robot</span><span><i class="sw trail"></i>path</span>
+      <span><i class="sw free"></i>free (seen, empty)</span><span><i class="sw occ"></i>wall / obstacle</span>
+      <span><i class="sw maybe"></i>probably obstacle</span><span><i class="sw unk"></i>not seen yet</span><span><i class="sw bot"></i>robot</span><span><i class="sw trail"></i>path</span>
     </div>
+    <div class="depthbar heightbar" id="heightBar"><span>floor</span><div class="scale"><i></i><div class="ticks" id="heightTicks"></div></div><span>high</span></div>
+    <div class="muted small" id="mapColorInfo"></div>
   </section>
 
   <section class="card talk op">
@@ -88,10 +95,12 @@
       <div class="tools">
         <button class="ghost" id="depthBtn" aria-pressed="true">Depth</button>
         <button class="ghost" id="colorBtn" aria-pressed="false">Colour</button>
+        <button class="ghost" id="palBtn" title="Switch the depth colours">Olive colours</button>
       </div>
     </div>
     <div class="imgwrap"><img id="depthImg" alt="depth image"><span class="muted" id="depthWait">waiting for depth images…</span></div>
-    <div class="depthbar"><span>0 m</span><i></i><span id="depthMax">4 m</span></div>
+    <div class="depthbar"><span>near</span><div class="scale"><i></i><div class="ticks" id="depthTicks"></div></div><span>far</span></div>
+    <div class="muted small depthkey"><span class="sw none"></span> grey = no reading (too close, too far, glass or black surfaces)</div>
     <div class="muted small" id="depthInfo"></div>
   </section>
 

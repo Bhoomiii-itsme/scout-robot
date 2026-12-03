@@ -1,0 +1,7 @@
+# Settings for the Scout boot units (scripts/systemd), read by debug/boot/scout_boot.sh.
+# Stage 1 launch args. delete_db:=false keeps the saved rtabmap map; use delete_db:=true for a fresh map each boot.
+STAGE1_ARGS="delete_db:=false"
+# VLM model: kd (distilled SmolVLM-256M) or smol500
+VLM_MODEL=kd
+# extra radio_link ros args, e.g. "-p explore_reask_s:=600.0"
+RADIO_ARGS=""

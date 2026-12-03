@@ -11,8 +11,11 @@ everything before the '*', two hex digits) so corrupted or foreign packets are d
 Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRED, ...), never commands.
 
   robot -> operator
-    S <seq> L<0|1> G<L|F|S|?> F<O|S|?> M<A|H|?> P<x>,<y>,<yaw_deg> V<v>     status (every status_period_s,
-                                                                          and at once when lock/safety changes)
+    S <seq> L<0|1> G<L|F|S|?> F<O|S|?> M<A|H|?> E<-|W|Y|N> N<ip,ip|-> P<x>,<y>,<yaw_deg> V<v>
+                      status (every status_period_s, and at once when lock/safety/explore/network changes)
+                      E = explore question: - not ready yet, W waiting for the operator, Y approved, N not yet
+                      N = robot IPv4 addresses where the map/depth test server (web_console) answers; - = none
+    P <text>          question for the operator (boot: "Scout is ready. Start exploring the area now?")
     C <caption>       new VLM caption           R <reply>      query_node reply (/user_response)
     A <I|W|C> <text>  alert                     K <ok|no> <reason>   command acknowledged / refused
     + <more text>     continuation of the previous C/R/A line when the text did not fit in one packet
@@ -21,6 +24,11 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
     X          stop (always allowed)
     D          ask the VLM for a caption now (/vlm/trigger)
     ?          send a status line now
+    E <Y|N|?>  answer the explore question (Y = start exploring, N = not yet, ? = ask me again)
+
+EXPLORE: "yes" only sets the latched /explore/approved flag (goal_mux then accepts frontier-explore goals).
+It never touches either motor lock: while they are on, no explore goal can move the robot.
+STOP (X) also withdraws the explore approval.
 
 MOTION RULE: identical to the web console (scout_web.command_filter.MotionGuard). This node never
 publishes /cmd_vel or action goals; motion text is refused while either lock is on.
@@ -41,8 +49,11 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
 
 from scout_web.command_filter import MotionGuard, clean_text
+import fcntl
 import glob
 import os
+import socket
+import struct
 
 from scout_web.radio_proto import frame, rylr_parse, rylr_send, split_text, unframe
 
@@ -71,6 +82,11 @@ class RadioLink(Node):
         p('allow_motion_commands', False,
           ParameterDescriptor(read_only=True, description='false = the radio can never send a motion command'))
         p('odom_topic', '/odometry/filtered', ro)
+        p('explore_prompt', True, ro)          # ask the operator before exploring (boot question)
+        p('explore_require_vlm', True, ro)     # "ready" also needs the VLM node (/vlm/caption publisher)
+        p('explore_repeat_s', 30.0, ro)        # repeat the question while unanswered
+        p('explore_reask_s', 0.0, ro)          # after "not yet": ask again after this long (0 = only on request)
+        p('web_port', 8080, ro)                # web_console port probed for the N (network) status token
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
         self.guard = MotionGuard(bool(g('allow_motion_commands')))
@@ -81,6 +97,10 @@ class RadioLink(Node):
         self.pose = None
         self.seq = 0
         self.last_key = None
+        self.explore = '-' if g('explore_prompt') else 'N'
+        self.explore_t = 0.0                  # last time the question was sent / answered
+        self.ready_logged = False
+        self.net = '-'
 
         self.create_subscription(String, '/vlm/caption', lambda m: self.send_text('C', m.data), 10)
         self.create_subscription(String, '/user_response', lambda m: self.send_text('R', m.data), 10)
@@ -94,7 +114,13 @@ class RadioLink(Node):
             self.create_subscription(AlertMsg, '/alerts', self.on_alert, 10)
         self.query_pub = self.create_publisher(String, '/user_query', 10)
         self.trigger_pub = self.create_publisher(Empty, '/vlm/trigger', 10)
+        self.explore_pub = self.create_publisher(Bool, '/explore/approved', LATCHED)
+        self.explore_state_pub = self.create_publisher(String, '/explore/state', LATCHED)
+        self._set_explore(self.explore, log=False)
         self.create_timer(float(g('status_period_s')), self.send_status)
+        self.create_timer(2.0, self.explore_tick)
+        self.create_timer(10.0, self.net_tick)
+        self.net_tick()
 
         self.ser = None
         self.rx_thread = threading.Thread(target=self.radio_loop, daemon=True)
@@ -127,8 +153,102 @@ class RadioLink(Node):
     def _locked(self):
         return bool(self.guard.lock_reasons(self.gate, self.motors, time.monotonic() - self.motors_t))
 
+    # ---------------------------------------------------------- explore question + network
+    def _ready_parts(self):
+        missing = []
+        if self.gate == 'UNKNOWN':
+            missing.append('motion gate')
+        if self.pose is None:
+            missing.append('odometry')
+        if self.g('explore_require_vlm') and self.count_publishers('/vlm/caption') == 0:
+            missing.append('VLM')
+        return missing
+
+    def _set_explore(self, state: str, log: bool = True):
+        self.explore = state
+        self.explore_t = time.monotonic()
+        self.explore_pub.publish(Bool(data=state == 'Y'))
+        self.explore_state_pub.publish(String(data={'-': 'NOT_READY', 'W': 'WAITING_FOR_OPERATOR',
+                                                    'Y': 'APPROVED', 'N': 'NOT_YET'}[state]))
+        if log:
+            self.get_logger().info(f'explore question: {state}')
+        self._maybe_status()
+
+    def _ask_explore(self):
+        self.explore_t = time.monotonic()
+        self.send('P Scout is ready. Start exploring the area now?')
+        self.send_status()
+
+    def explore_tick(self):
+        now = time.monotonic()
+        if self.explore == '-':
+            missing = self._ready_parts()
+            if missing:
+                return
+            self.get_logger().info('stack ready: asking the operator whether to start exploring')
+            self._set_explore('W')
+            self._ask_explore()
+        elif self.explore == 'W' and now - self.explore_t >= float(self.g('explore_repeat_s')):
+            self._ask_explore()
+        elif self.explore == 'N' and float(self.g('explore_reask_s')) > 0 and \
+                now - self.explore_t >= float(self.g('explore_reask_s')) and not self._ready_parts():
+            self._set_explore('W')
+            self._ask_explore()
+
+    def on_explore_answer(self, arg: str):
+        a = arg.strip().upper()[:1]
+        if a == 'Y':
+            self._set_explore('Y')
+            self.send('K ok explore')
+            locked = self._locked()
+            self.send_text('R', 'Exploring approved. ' + (
+                'The motors are locked, so Scout stays still until they are unlocked on the robot.' if locked
+                else 'Scout will explore when exploration goals arrive.'))
+        elif a == 'N':
+            self._set_explore('N')
+            self.send('K ok not yet')
+            self.send_text('R', 'OK, Scout will wait. Press "Start exploring" when you are ready.')
+        elif a == '?':
+            missing = self._ready_parts()
+            if missing:
+                self._set_explore('-')
+                self.send_text('R', 'Scout is not ready yet: waiting for ' + ', '.join(missing) + '.')
+            else:
+                self._set_explore('W')
+                self._ask_explore()
+
+    @staticmethod
+    def _ipv4_addrs():
+        out = []
+        for ifn in sorted(os.listdir('/sys/class/net')):
+            if ifn == 'lo' or ifn.startswith(('docker', 'br-', 'veth', 'dummy', 'virbr')):
+                continue
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    raw = fcntl.ioctl(s.fileno(), 0x8915, struct.pack('256s', ifn[:15].encode()))  # SIOCGIFADDR
+                out.append(socket.inet_ntoa(raw[20:24]))
+            except OSError:
+                pass                                # interface without IPv4
+        return out
+
+    def net_tick(self):
+        net = '-'
+        try:
+            with socket.create_connection(('127.0.0.1', int(self.g('web_port'))), timeout=0.3):
+                pass
+            net = ','.join(self._ipv4_addrs()[:4]) or '-'
+        except OSError:
+            pass                                    # map server not running
+        if net != self.net:
+            self.net = net
+            self.get_logger().info(f'map/depth server reachable at: {net}')
+            self.last_key = None
+            self._maybe_status()
+
     def _maybe_status(self):
-        key = (self._locked(), self.gate, self.safety[:4])
+        if not hasattr(self, 'seq'):
+            return
+        key = (self._locked(), self.gate, self.safety[:4], self.explore, self.net)
         if key != self.last_key:
             self.last_key = key
             self.send_status()
@@ -141,7 +261,8 @@ class RadioLink(Node):
         if self.pose:
             x, y, yaw, v = self.pose
             pos = f' P{x:.2f},{y:.2f},{yaw:.0f} V{v:.2f}'
-        self.send(f'S {self.seq} L{1 if self._locked() else 0} G{g} F{f} M{self.mode}{pos}', front=True)
+        self.send(f'S {self.seq} L{1 if self._locked() else 0} G{g} F{f} M{self.mode} E{self.explore} N{self.net}{pos}',
+                  front=True)
 
     # ---------------------------------------------------------- operator input
     def on_packet(self, body: str):
@@ -155,6 +276,10 @@ class RadioLink(Node):
         if cmd == 'X':
             self.query_pub.publish(String(data='stop'))
             self.send('K ok stop')
+            if self.explore == 'Y':
+                self._set_explore('N')          # STOP also withdraws the explore approval
+        elif cmd == 'E':
+            self.on_explore_answer(arg)
         elif cmd == 'D':
             self.trigger_pub.publish(Empty())
             self.send('K ok describe')

@@ -1,0 +1,18 @@
+[Unit]
+Description=Scout 2/3: locked robot stack (Stage 1 + Nav2 + safety + agents, motors locked)
+After=docker.service network.target scout-vlm.service
+Wants=scout-vlm.service
+Requires=docker.service
+PartOf=scout-robot.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=nvidia
+ExecStart=/home/nvidia/Desktop/Scout_robot/capstone_slam/debug/boot/scout_boot.sh stack
+ExecStop=/home/nvidia/Desktop/Scout_robot/capstone_slam/debug/boot/scout_boot.sh stop-stack
+TimeoutStartSec=300
+TimeoutStopSec=60
+
+[Install]
+WantedBy=scout-robot.target

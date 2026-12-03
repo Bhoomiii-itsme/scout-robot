@@ -1,0 +1,7 @@
+[Unit]
+Description=Scout robot (VLM -> locked stack -> ESP-NOW radio link; map/depth test server)
+After=docker.service
+Wants=scout-vlm.service scout-stack.service scout-radio.service scout-web.service
+
+[Install]
+WantedBy=multi-user.target

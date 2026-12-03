@@ -28,14 +28,33 @@
 
 <div class="notice" id="notice" hidden></div>
 
+<section class="askcard" id="askCard" hidden role="alertdialog" aria-labelledby="askText" aria-live="assertive">
+  <div class="asktext">
+    <svg viewBox="0 0 32 32" class="logo" aria-hidden="true"><circle cx="16" cy="16" r="14" /><path d="M9 19 L16 8 L23 19 Z" /><circle cx="16" cy="22" r="2.4" /></svg>
+    <div>
+      <h2 id="askText">Scout is ready. Start exploring the area now?</h2>
+      <p class="muted" id="askHint">Answer with the buttons, or press "Answer by voice" and say yes or no.</p>
+    </div>
+  </div>
+  <div class="askbtns">
+    <button class="primary big" id="askYes">Start</button>
+    <button class="ghost big" id="askNo">Not yet</button>
+    <button class="ghost" id="askVoice" title="Listens for yes or no">🎤 Answer by voice</button>
+    <label class="toggle"><input type="checkbox" id="askSpeak" checked> Read it aloud</label>
+  </div>
+  <p class="muted small lockline" id="askLock"></p>
+</section>
+
 <main class="grid opgrid">
   <section class="card radio">
     <div class="cardhead"><h2>Radio link</h2><span class="muted" id="linkInfo"></span></div>
     <div class="radiorow">
       <button class="primary" id="connectBtn">Connect radio</button>
       <button class="ghost" id="pingBtn" disabled>Ask status</button>
-      <a class="ghost" id="mapLink" target="_blank" rel="noopener">Map view (testing) ↗</a>
+      <button class="ghost" id="exploreBtn" hidden title="Tell Scout it may start exploring">Start exploring</button>
+      <a class="ghost" id="mapLink" target="_blank" rel="noopener" hidden>Full map view (testing) ↗</a>
     </div>
+    <p class="muted small" id="netInfo"></p>
     <details class="sttopts" id="radioOpts">
       <summary>Radio settings</summary>
       <label>Baud <select id="baudSel"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option selected>115200</option></select></label>
@@ -43,7 +62,7 @@
       <label>LoRa robot address <input id="addrIn" size="4" value="1" inputmode="numeric"></label>
       <label>PIN <input id="pinIn" size="8" autocomplete="off"></label>
       <label>Gap between packets (s) <input id="gapIn" size="4" value="0.1"></label>
-      <label>Map page <input id="mapUrlIn" size="28" value="http://192.168.55.1:8080/"></label>
+      <label>Map server (also tried) <input id="mapUrlIn" size="28" value="http://192.168.55.1:8080/"></label>
     </details>
     <div class="log small" id="rawLog" hidden></div>
   </section>
@@ -74,6 +93,16 @@
       <p class="muted small" id="sttNote"></p>
     </details>
     <div class="log" id="chat" aria-live="polite"></div>
+  </section>
+
+  <section class="card views" id="viewCard" hidden>
+    <div class="cardhead"><h2>Map and depth <span class="tag">testing</span></h2><span class="muted" id="viewSrc"></span></div>
+    <div class="viewpair">
+      <figure><div class="imgwrap mapimg"><img id="viewMap" alt="Map from the robot"><span class="muted" id="viewMapNone">no map yet</span></div>
+        <figcaption class="muted">Map (top = +y). Wall = dark olive, free = cream, unknown = sand.</figcaption></figure>
+      <figure><div class="imgwrap"><img id="viewDepth" alt="Depth camera"><span class="muted" id="viewDepthNone">no depth image yet</span></div>
+        <figcaption class="muted">Depth: red = near, blue = far, grey = no reading.</figcaption></figure>
+    </div>
   </section>
 
   <section class="card vlm">

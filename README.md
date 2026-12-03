@@ -27,6 +27,15 @@ RealSense L515 + ESP32 base, RTAB-Map SLAM, Nav2, a safety layer, an agent layer
 - **Map/depth test view** (robot, temporary): `robot_ws/src/scout_web/scout_web/web_console.py`.
   View-only; it is a separate node, so removing it later = not starting it (or deleting the node and `static/`).
 
+- **Boot question**: when the stack is up, the robot asks over the radio *"Scout is ready. Start exploring the
+  area now?"*. The site shows **Start** / **Not yet** (and reads it aloud; answer by voice with yes/no).
+  "Start" only sets `/explore/approved`, which lets `goal_mux` accept frontier-explore goals. It never unlocks
+  the motors. STOP withdraws it.
+- **Map + depth on the site**: shown only when the robot reports a running map server (status token `N`) and
+  this browser can actually load it (same Wi-Fi, or the USB link). On a radio-only link the card stays hidden.
+  From the GitHub Pages site, Chrome asks once to allow local-network access; for `https://<jetson>:8443`
+  open that address once and accept the robot's certificate.
+
 ### Motion safety
 Remote links only ever publish operator **text** on `/user_query`; they never publish `/cmd_vel` or goals.
 Text that would move the robot (go to …, autonomous mode) is refused on the robot unless
@@ -55,6 +64,17 @@ cd /workspace/robot_ws && colcon build --symlink-install
 # on the Jetson host
 bash debug/run_web_console.sh start          # map + depth test view on :8080
 bash debug/run_radio_link.sh start             # ESP-NOW bridge on the first USB serial ESP32
+```
+
+### Start at boot (systemd)
+`scripts/systemd/` holds the units: `scout-vlm` (loads the VLM first and waits for "models ready") →
+`scout-stack` (locked stack) → `scout-radio` (ESP-NOW link + boot question); `scout-web` (map/depth server)
+runs beside them. All are pulled in by `scout-robot.target`. The steps are in `debug/boot/scout_boot.sh`;
+settings (e.g. `STAGE1_ARGS="delete_db:=false"` keeps the saved map) go in `/etc/default/scout-robot`.
+```bash
+sudo bash scripts/systemd/install.sh        # on the Jetson, from capstone_slam/ (the repo's scripts/ folder)
+sudo systemctl start scout-robot.target     # or reboot
+journalctl -u scout-vlm -u scout-stack -u scout-radio -u scout-web -f
 ```
 
 LoRa instead of ESP-NOW: `bash debug/run_radio_link.sh start "-p port:=/dev/ttyUSB0 -p baud:=9600 -p mode:=transparent -p min_gap_s:=1.0 -p max_line:=200"`

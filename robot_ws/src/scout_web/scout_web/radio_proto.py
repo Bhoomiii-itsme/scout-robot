@@ -52,7 +52,7 @@ def rylr_parse(raw: str):
 
 
 def parse_status(body: str) -> dict:
-    """'S 12 L1 GL FO MH P1.20,-0.40,90 V0.00' -> dict."""
+    """'S 12 L1 GL FO MH EW N192.168.55.1 P1.20,-0.40,90 V0.00' -> dict."""
     out = {}
     toks = body.split()
     if len(toks) > 1:
@@ -67,6 +67,10 @@ def parse_status(body: str) -> dict:
             out['safety'] = {'O': 'OK', 'S': 'STOP'}.get(v, 'UNKNOWN')
         elif k == 'M':
             out['mode'] = {'A': 'AUTONOMOUS_AGENT', 'H': 'HUMAN_MONITORING'}.get(v, 'UNKNOWN')
+        elif k == 'E':
+            out['explore'] = {'-': 'NOT_READY', 'W': 'WAITING', 'Y': 'APPROVED', 'N': 'NOT_YET'}.get(v, 'UNKNOWN')
+        elif k == 'N':
+            out['net'] = [] if v in ('', '-') else v.split(',')
         elif k == 'P':
             try:
                 x, y, yaw = (float(a) for a in v.split(','))

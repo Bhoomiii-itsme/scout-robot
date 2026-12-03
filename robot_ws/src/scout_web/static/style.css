@@ -94,14 +94,14 @@ body.viewonly .grid { grid-template-areas: "map depth" "map status"; grid-templa
 
 /* ---------- map */
 .mapwrap { position: relative; height: min(68vh, 640px); min-height: 320px; border-radius: 10px; overflow: hidden;
-  background: var(--khaki); border: 1px solid var(--line); touch-action: none; }
+  background: #C4BA98; border: 1px solid var(--line); touch-action: none; }
 #map { width: 100%; height: 100%; display: block; cursor: grab; }
 #map:active { cursor: grabbing; }
 .maphover { position: absolute; right: 8px; bottom: 8px; font-size: .75rem; color: var(--olive-dk);
   background: rgba(255, 253, 247, .85); padding: 2px 7px; border-radius: 6px; }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 8px; font-size: .78rem; color: var(--muted); }
 .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; border: 1px solid var(--line); }
-.sw.free { background: #FCFAF2; } .sw.occ { background: #424D1C; } .sw.unk { background: #E2DDC9; }
+.sw.free { background: #FFFDF4; } .sw.occ { background: #343E14; } .sw.unk { background: #C4BA98; } .sw.maybe { background: #A3AE70; }
 .sw.bot { background: var(--olive); border-radius: 50%; } .sw.trail { background: #B7811A; }
 
 /* ---------- talk */
@@ -182,13 +182,48 @@ dialog menu { padding: 0; margin: 10px 0 0; text-align: right; }
 .imgwrap img { width: 100%; height: 100%; object-fit: contain; display: none; }
 .imgwrap img.on { display: block; }
 .depthbar { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: .74rem; color: var(--muted); }
-.depthbar i { flex: 1; height: 8px; border-radius: 4px; background: linear-gradient(90deg, #B7811A, #C4CBA0 35%, #6B7A2A 70%, #2E3612); }
+.depthbar .scale { flex: 1; position: relative; padding-bottom: 16px; }
+.depthbar i { display: block; height: 10px; border-radius: 5px;
+  background: linear-gradient(90deg, #B71D02 0%, #EB500E 12.5%, #FE9E2F 25%, #E3DB38 37.5%, #A4FC3C 50%, #43F787 62.5%, #1AD2D2 75%, #4391FE 87.5%, #424BB5 100%); }
+.depthbar.olive i { background: linear-gradient(90deg, #B7811A, #C4CBA0 35%, #6B7A2A 70%, #2E3612); }
+.depthbar .ticks { position: absolute; left: 0; right: 0; top: 12px; height: 14px; }
+.depthbar .ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; font-size: .68rem; }
+.depthbar .ticks span:first-child { transform: none; } .depthbar .ticks span:last-child { transform: translateX(-100%); }
+.depthkey { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.sw.none { display: inline-block; width: 12px; height: 12px; border-radius: 3px; background: #969696; }
 
 /* ---------- operator site (LoRa) */
-.opgrid { grid-template-areas: "radio radio" "talk vlm" "talk status" "alerts alerts"; grid-template-columns: minmax(0, 1.2fr) minmax(300px, 1fr); }
+.opgrid { grid-template-areas: "radio radio" "views views" "talk vlm" "talk status" "alerts alerts"; grid-template-columns: minmax(0, 1.2fr) minmax(300px, 1fr); }
+.opgrid:has(#viewCard[hidden]) { grid-template-areas: "radio radio" "talk vlm" "talk status" "alerts alerts"; }
+.views { grid-area: views; }
+.viewpair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.viewpair figure { margin: 0; } .viewpair figcaption { margin-top: 6px; font-size: .74rem; }
+.mapimg { background: #C4BA98; } .mapimg img { image-rendering: pixelated; }
+@media (max-width: 700px) { .viewpair { grid-template-columns: 1fr; } }
+/* boot question: "Scout is ready. Start exploring the area now?" */
+.askcard { margin: 12px 18px 0; padding: 16px 18px; border-radius: var(--radius); background: var(--olive-lt);
+  border: 2px solid var(--olive); box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px; }
+.askcard[hidden] { display: none; }
+.asktext { display: flex; gap: 12px; align-items: center; }
+.asktext .logo { width: 38px; height: 38px; flex: none; }
+.asktext h2 { font-size: 1.15rem; margin: 0 0 2px; color: var(--olive-xdk); }
+.asktext p { margin: 0; }
+.askbtns { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.big { font-size: 1rem; padding: 11px 26px; border-radius: 12px; font-weight: 700; }
+.ghost.big { background: var(--paper); }
+.ghost.listening { background: var(--olive); color: var(--cream); }
+.lockline { margin: 0; color: var(--brick); }
 .radio { grid-area: radio; }
-@media (max-width: 900px) { .opgrid { grid-template-columns: 1fr; grid-template-areas: "radio" "talk" "vlm" "status" "alerts"; } }
+@media (max-width: 900px) { .opgrid, .opgrid:has(#viewCard[hidden]) { grid-template-columns: 1fr; grid-template-areas: "radio" "views" "talk" "vlm" "status" "alerts"; } }
 .radiorow { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 a.ghost { text-decoration: none; display: inline-block; }
+[hidden] { display: none !important; }
 .sttopts input { font: inherit; border: 1px solid var(--line); background: var(--cream); border-radius: 6px; padding: 2px 6px; }
 .notice a, .hint a { color: var(--olive-dk); }
+
+/* ---------- map colour modes */
+.seg { display: inline-flex; } .seg button { border-radius: 0; margin-left: -1px; }
+.seg button:first-child { border-radius: 8px 0 0 8px; } .seg button:last-child { border-radius: 0 8px 8px 0; }
+.seg button[aria-pressed="true"], .tools button[aria-pressed="true"] { background: var(--olive); color: #fff; }
+.heightbar i { background: linear-gradient(90deg, #4666DD 0%, #37A8FA 12.5%, #18DEC0 25%, #59FB73 37.5%, #AFFA37 50%, #EBD339 62.5%, #FE962B 75%, #EA4E0D 87.5%, #B71D02 100%) !important; }
+.heightbar[hidden] { display: none; }

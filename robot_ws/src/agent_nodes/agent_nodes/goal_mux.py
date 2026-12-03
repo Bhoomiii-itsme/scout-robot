@@ -15,6 +15,8 @@ Rules
   * While a safety stop is active (/safety/stop True), new goals are rejected and the
     active goal is cancelled (param cancel_on_safety_stop).
   * Feedback is relayed to the caller of the active goal.
+  * Explore goals are accepted only after the operator said yes to "Start exploring the area now?"
+    (latched /explore/approved True, set by radio_link). A withdrawn approval cancels the active explore goal.
 Nothing here can move the robot by itself: motion still has to pass cmd_vel_gate and the
 base_controller motor lock.
 """
@@ -31,6 +33,7 @@ from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalRespons
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
 
 SOURCES = {  # name -> (action name, priority)
@@ -57,10 +60,13 @@ class GoalMux(Node):
         self.declare_parameter("server_wait_s", 5.0)
         self.declare_parameter("cancel_on_safety_stop", True)
         self.declare_parameter("safety_stop_topic", "/safety/stop")
+        self.declare_parameter("require_explore_approval", True)
+        self.declare_parameter("explore_approved_topic", "/explore/approved")
 
         self._lock = threading.RLock()
         self._active: Optional[_Active] = None
         self._safety_stop = False
+        self._explore_ok = not bool(self.get_parameter("require_explore_approval").value)
         self._server_wait_s = float(self.get_parameter("server_wait_s").value)
         self._cancel_on_stop = bool(self.get_parameter("cancel_on_safety_stop").value)
 
@@ -78,6 +84,9 @@ class GoalMux(Node):
         self._state_pub = self.create_publisher(String, "goal_mux/active", 10)
         self.create_subscription(Bool, self.get_parameter("safety_stop_topic").value, self._on_stop, 10,
                                  callback_group=cb)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(Bool, self.get_parameter("explore_approved_topic").value, self._on_explore, latched, callback_group=cb)
         self.get_logger().info("goal_mux ready: operator(3) > agent(2) > explore(1) -> "
                                f"{self.get_parameter('nav2_action').value}")
 
@@ -97,7 +106,23 @@ class GoalMux(Node):
         elif was and not self._safety_stop:
             self.get_logger().info("safety stop cleared")
 
+    def _on_explore(self, msg: Bool) -> None:
+        if not bool(self.get_parameter("require_explore_approval").value):
+            return
+        was, self._explore_ok = self._explore_ok, bool(msg.data)
+        if was != self._explore_ok:
+            self.get_logger().info(f"explore {'approved by the operator' if self._explore_ok else 'not approved'}")
+        if was and not self._explore_ok:
+            with self._lock:
+                act = self._active
+            if act is not None and act.source == "explore":
+                act.preempted = True
+                self._cancel_nav(act)
+
     def _on_goal(self, goal, source: str, prio: int) -> GoalResponse:
+        if source == "explore" and not self._explore_ok:
+            self.get_logger().info("rejected explore goal: the operator has not approved exploring")
+            return GoalResponse.REJECT
         if self._safety_stop:
             self.get_logger().warn(f"rejected {source} goal: safety stop active")
             return GoalResponse.REJECT

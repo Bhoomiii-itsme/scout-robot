@@ -1,0 +1,18 @@
+[Unit]
+Description=Scout 1/3: VLM node (distilled SmolVLM, loads first to reserve GPU memory)
+After=docker.service network.target 
+Wants=
+Requires=docker.service
+PartOf=scout-robot.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=nvidia
+ExecStart=/home/nvidia/Desktop/Scout_robot/capstone_slam/debug/boot/scout_boot.sh vlm
+ExecStop=/home/nvidia/Desktop/Scout_robot/capstone_slam/debug/boot/scout_boot.sh stop-vlm
+TimeoutStartSec=420
+TimeoutStopSec=60
+
+[Install]
+WantedBy=scout-robot.target

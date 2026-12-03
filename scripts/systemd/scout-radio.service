@@ -1,0 +1,18 @@
+[Unit]
+Description=Scout 3/3: ESP-NOW radio link (asks the operator before exploring)
+After=docker.service network.target scout-stack.service
+Wants=scout-stack.service
+Requires=docker.service
+PartOf=scout-robot.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=nvidia
+ExecStart=/home/nvidia/Desktop/Scout_robot/capstone_slam/debug/boot/scout_boot.sh radio
+ExecStop=/home/nvidia/Desktop/Scout_robot/capstone_slam/debug/boot/scout_boot.sh stop-radio
+TimeoutStartSec=60
+TimeoutStopSec=60
+
+[Install]
+WantedBy=scout-robot.target

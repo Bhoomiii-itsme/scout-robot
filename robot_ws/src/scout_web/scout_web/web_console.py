@@ -11,6 +11,8 @@ Endpoints
   GET  /events           Server-Sent Events: 'state' once a second + 'caption'/'response'/'alert'/... at once
   GET  /map.png          RTAB-Map occupancy grid as a PNG in the page's colours (re-encoded at most every map_period_s)
   GET  /image/color.jpg  small colour snapshot   } each image subscription exists only while someone is
+  GET  /map_color.png?mode=height|photo  the map with RTAB-Map's 3-D cloud on top (seen from above), coloured
+                         by height or by the camera's colours; /cloud_map is subscribed only while polled (5 s)
   GET  /image/depth.jpg  colourised depth image  } polling it (5 s), so a closed tab costs nothing
   POST /api/command      {"text": "..."} -> /user_query (query_node). See MOTION RULE.
   POST /api/stop         "stop" -> /user_query. Always allowed.
@@ -43,7 +45,7 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import rclpy
@@ -52,7 +54,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from nav_msgs.msg import OccupancyGrid, Odometry
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, PointCloud2
 from std_msgs.msg import Bool, Empty, String
 from tf2_msgs.msg import TFMessage
 
@@ -73,16 +75,19 @@ except Exception:  # pragma: no cover
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
-# Map colours (RGB): cream for free space, khaki for unknown, dark olive for walls.
+# Map colours (RGB), chosen so the three classes are easy to tell apart at a glance:
+#   free space = bright cream white, unknown = darker sand, walls/obstacles = dark olive,
+#   "probably occupied" (grid value 26-64) = sage.
+UNKNOWN_RGB = (196, 186, 152)
 _LUT = np.zeros((102, 3), np.uint8)          # index = value + 1  (-1 .. 100)
-_LUT[0] = (226, 221, 201)                      # unknown
+_LUT[0] = UNKNOWN_RGB
 for _v in range(0, 101):
-    if _v <= 20:
-        _LUT[_v + 1] = (252, 250, 242)         # free
+    if _v <= 25:
+        _LUT[_v + 1] = (255, 253, 244)         # free
     elif _v < 65:
-        _LUT[_v + 1] = (196, 203, 160)         # maybe (light sage)
+        _LUT[_v + 1] = (163, 174, 112)         # maybe (sage)
     else:
-        _LUT[_v + 1] = (66, 77, 28)            # occupied
+        _LUT[_v + 1] = (52, 62, 20)            # occupied (dark olive)
 
 
 def yaw_of(q) -> float:
@@ -133,6 +138,21 @@ for _i in range(256):
             _DEPTH_LUT[_i] = [round(_ca[k] + (_cb[k] - _ca[k]) * _t) for k in range(3)]
             break
 
+# Rainbow depth (BGR): turbo ramp reversed so near = red/warm and far = blue/cool. The darkest ends of turbo
+# are skipped so every distance stays readable; no return = grey.
+if hasattr(cv2, 'COLORMAP_TURBO'):
+    _TURBO = cv2.applyColorMap(np.arange(256, dtype=np.uint8).reshape(-1, 1), cv2.COLORMAP_TURBO).reshape(256, 3)
+    _RAINBOW_LUT = _TURBO[np.round(235 - np.arange(256) * 215 / 255.0).astype(np.int32)].copy()
+else:  # very old OpenCV: jet is close enough
+    _JET = cv2.applyColorMap(np.arange(256, dtype=np.uint8).reshape(-1, 1), cv2.COLORMAP_JET).reshape(256, 3)
+    _RAINBOW_LUT = _JET[255 - np.arange(256)].copy()
+# Height colours for the map (BGR): floor-level blue .. high red (turbo without its darkest ends).
+if hasattr(cv2, 'COLORMAP_TURBO'):
+    _HEIGHT_LUT = _TURBO[np.round(30 + np.arange(256) * 205 / 255.0).astype(np.int32)].copy()
+else:
+    _HEIGHT_LUT = _RAINBOW_LUT[::-1].copy()
+DEPTH_PALETTES = {'rainbow': (_RAINBOW_LUT, (150, 150, 150)), 'olive': (_DEPTH_LUT, (201, 221, 226))}
+
 
 def color_to_bgr(msg):
     ch = {'rgb8': 3, 'bgr8': 3, 'mono8': 1}.get(msg.encoding)
@@ -159,8 +179,9 @@ def depth_to_rgb(node, msg):
     node.hub.set('depth', {'center_m': round(float(np.median(c)), 2) if c.size else None,
                            'valid': round(float(np.count_nonzero(d > 0)) / d.size, 2), 'w': w, 'h': h})
     idx = np.clip(d / float(node.g('depth_max_m')) * 255.0, 0, 255).astype(np.uint8)
-    out = _DEPTH_LUT[idx]
-    out[d <= 0] = (201, 221, 226)
+    lut, none = DEPTH_PALETTES.get(node.depth_palette, DEPTH_PALETTES['rainbow'])
+    out = lut[idx]
+    out[d <= 0] = none
     return out
 
 
@@ -178,6 +199,8 @@ class Hub:
         self.map_png: Optional[bytes] = None
         self.map_png_version = -1
         self.img_jpg: Dict[str, Optional[bytes]] = {'color': None, 'depth': None}
+        self.cloud_wanted = 0.0                        # monotonic time until /cloud_map is wanted
+        self.cloud_png: Dict[str, Any] = {}            # mode -> (png bytes, monotonic time encoded)
 
     def set(self, key: str, value: Any, topic: Optional[str] = None) -> None:
         with self.lock:
@@ -252,6 +275,9 @@ class WebConsole(Node):
         p('camera_topic', '/camera/color/image_raw', ro)
         p('depth_topic', '/camera/aligned_depth_to_color/image_raw', ro)
         p('depth_max_m', 4.0, ro)                       # colour scale of the depth image
+        p('cloud_topic', '/cloud_map', ro)               # RTAB-Map's assembled map cloud (x y z rgb, map frame)
+        p('height_max_m', 2.0, ro)                      # top of the height colour scale, above the floor
+        p('depth_palette', 'rainbow', ro)               # rainbow (near red .. far blue) | olive
         p('operator_panels', False, ro)                 # true = page also shows talk/VLM/alerts and accepts commands
         p('map_frame', 'map', ro)
         p('odom_frame', 'odom', ro)
@@ -274,6 +300,7 @@ class WebConsole(Node):
             'map_frame': g('map_frame'),
             'operator_panels': bool(g('operator_panels')),
             'depth_max_m': float(g('depth_max_m')),
+            'height_max_m': float(g('height_max_m')),
         })
         hub.set('gate', 'UNKNOWN')
         hub.set('motors_enabled', None)
@@ -299,12 +326,20 @@ class WebConsole(Node):
         # ---- viewer-gated subscriptions
         self.heavy = []
         self.img_subs = {'color': None, 'depth': None}
+        self.depth_palette = str(self.g('depth_palette'))   # the page can switch it: /image/depth.jpg?p=olive
         self.img_last = {'color': 0.0, 'depth': 0.0}
+        self.cloud_sub = None
+        self.last_cloud = None
+        self.cloud_lock = threading.Lock()
         self.panels = bool(g('operator_panels'))
         self.map_to_odom = None              # (x, y, yaw, monotonic)
         self.odom_pose = None
         self.last_map_msg = None
         self.map_version = 0
+        # a new map (web console restarted, or RTAB-Map restarted with an empty database) gets a new session id
+        # so open pages drop the old picture, the old path and their zoom
+        self.map_session = int(time.time())
+        self.map_known_m2 = 0.0
         self.map_lock = threading.Lock()
         self.cmd_times: deque = deque(maxlen=10)
         self.last_describe = 0.0
@@ -377,7 +412,18 @@ class WebConsole(Node):
             self.last_map_msg = msg
             self.map_version += 1
         i = msg.info
-        self.hub.set('map', {'version': self.map_version, 'w': i.width, 'h': i.height,
+        try:
+            g = np.frombuffer(msg.data, np.int8)
+        except (TypeError, ValueError):
+            g = np.asarray(msg.data, dtype=np.int8)
+        cell = i.resolution * i.resolution
+        stats = {'free_m2': round(float(np.count_nonzero((g >= 0) & (g <= 25))) * cell, 1),
+                 'occ_m2': round(float(np.count_nonzero(g >= 65)) * cell, 1)}
+        known = stats['free_m2'] + stats['occ_m2']
+        if self.map_known_m2 > 4.0 and known < 0.3 * self.map_known_m2:   # map shrank: RTAB-Map started over
+            self.map_session += 1
+        self.map_known_m2 = known
+        self.hub.set('map', {'version': self.map_version, 'session': self.map_session, 'w': i.width, 'h': i.height, **stats,
                              'res': i.resolution, 'ox': i.origin.position.x, 'oy': i.origin.position.y,
                              'oyaw': yaw_of(i.origin.orientation), 'frame': msg.header.frame_id},
                      self.g('map_topic'))
@@ -425,6 +471,63 @@ class WebConsole(Node):
             self._map_enc_t = time.monotonic()
         return hub.map_png
 
+    def on_cloud(self, msg) -> None:
+        with self.cloud_lock:
+            self.last_cloud = msg                   # decoded only when a page asks for a picture
+        self.hub.touch(self.g('cloud_topic'))
+
+    def map_color_png(self, mode: str) -> Optional[bytes]:
+        """The occupancy map with the 3-D cloud seen from above: each cell shows its highest point."""
+        hub = self.hub
+        hub.cloud_wanted = time.monotonic() + 5.0
+        old = hub.cloud_png.get(mode)
+        if old and time.monotonic() - old[1] < float(self.g('map_period_s')):
+            return old[0]
+        with self.map_lock:
+            mmsg = self.last_map_msg
+        with self.cloud_lock:
+            cmsg = self.last_cloud
+        if cv2 is None or mmsg is None:
+            return None
+        i = mmsg.info
+        w, h, res, ox, oy = i.width, i.height, i.resolution, i.origin.position.x, i.origin.position.y
+        try:
+            grid = np.frombuffer(mmsg.data, np.int8).reshape(h, w)
+        except (TypeError, ValueError):
+            grid = np.asarray(mmsg.data, dtype=np.int8).reshape(h, w)
+        img = cv2.cvtColor(_LUT[grid.astype(np.int16) + 1], cv2.COLOR_RGB2BGR)   # row 0 = smallest y here
+        info = {'mode': mode, 'points': 0, 'flat': None}
+        if cmsg is not None and cmsg.width * cmsg.height > 0:
+            off = {f.name: f.offset for f in cmsg.fields}
+            if all(k in off for k in ('x', 'y', 'z')) and cmsg.point_step % 4 == 0:
+                a = np.frombuffer(cmsg.data, np.float32).reshape(-1, cmsg.point_step // 4)
+                x, y, z = a[:, off['x'] // 4], a[:, off['y'] // 4], a[:, off['z'] // 4]
+                cx = np.floor((x - ox) / res).astype(np.int64)
+                cy = np.floor((y - oy) / res).astype(np.int64)
+                ok = (cx >= 0) & (cx < w) & (cy >= 0) & (cy < h) & np.isfinite(z)
+                cx, cy, z, sel = cx[ok], cy[ok], z[ok], np.nonzero(ok)[0]
+                info['points'] = int(z.size)
+                if z.size:
+                    floor = float(np.percentile(z, 2))
+                    hgt = z - floor
+                    info['flat'] = bool(float(np.percentile(hgt, 98)) < 0.05)
+                    order = np.argsort(z, kind='stable')          # highest point is written last and wins
+                    cx, cy, hgt, sel = cx[order], cy[order], hgt[order], sel[order]
+                    if mode == 'photo' and 'rgb' in off:
+                        packed = a[sel, off['rgb'] // 4].copy().view(np.uint32)
+                        bgr = np.stack([packed & 255, (packed >> 8) & 255, (packed >> 16) & 255], 1).astype(np.uint8)
+                        img[cy, cx] = bgr
+                    else:
+                        top = hgt >= 0.08                         # floor cells keep the map's 'free' colour
+                        idx = np.clip(hgt[top] / float(self.g('height_max_m')) * 255.0, 0, 255).astype(np.uint8)
+                        img[cy[top], cx[top]] = _HEIGHT_LUT[idx]
+        hub.set('map_color', info)
+        ok, buf = cv2.imencode('.png', img[::-1], [cv2.IMWRITE_PNG_COMPRESSION, 3])
+        if not ok:
+            return None
+        hub.cloud_png[mode] = (buf.tobytes(), time.monotonic())
+        return hub.cloud_png[mode][0]
+
     # ------------------------------------------------------------ housekeeping (executor thread)
     def housekeeping(self) -> None:
         now = time.monotonic()
@@ -451,6 +554,17 @@ class WebConsole(Node):
                 self.destroy_subscription(self.img_subs[kind])
                 self.img_subs[kind] = None
                 hub.img_jpg[kind] = None
+        want_cloud = now < hub.cloud_wanted
+        if want_cloud and self.cloud_sub is None:
+            self.cloud_sub = self.create_subscription(PointCloud2, self.g('cloud_topic'), self.on_cloud, 1)
+            self.get_logger().info('map colour view open: subscribed to ' + self.g('cloud_topic'))
+        elif not want_cloud and self.cloud_sub is not None:
+            self.destroy_subscription(self.cloud_sub)
+            self.cloud_sub = None
+            with self.cloud_lock:
+                self.last_cloud = None
+            hub.cloud_png = {}
+            self.get_logger().info('map colour view closed: dropped ' + self.g('cloud_topic'))
         hub.set('system', _read_proc())
         hub.set('lock', self.lock_state())
 
@@ -493,6 +607,9 @@ class WebConsole(Node):
 
 
 # ====================================================================== HTTP
+# Read-only URLs the operator site (another origin) may load with fetch(): ping, map and camera views.
+CORS_PATHS = ('/api/ping', '/map.png', '/map_color.png', '/image/depth.jpg', '/image/color.jpg')
+
 def make_handler(node: WebConsole, hub: Hub, static_dir: str):
     pin = str(node.g('access_pin') or '')
 
@@ -505,6 +622,8 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
 
         def _send(self, code: int, body: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
             self.send_response(code)
+            if self.command in ('GET', 'HEAD') and urlparse(self.path).path in CORS_PATHS:
+                self.send_header('Access-Control-Allow-Origin', '*')   # read-only views for the operator site
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
@@ -517,16 +636,39 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
         def _json(self, code: int, obj: Any) -> None:
             self._send(code, json.dumps(obj).encode(), 'application/json')
 
+        def do_OPTIONS(self):  # noqa: N802
+            # CORS / Local-Network-Access preflight from the operator site (GitHub Pages): read-only paths only
+            if urlparse(self.path).path not in CORS_PATHS:
+                return self._send(404, b'', 'text/plain')
+            self.send_response(204)
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Access-Control-Allow-Methods', 'GET')
+            self.send_header('Access-Control-Allow-Private-Network', 'true')
+            self.send_header('Access-Control-Allow-Local-Network', 'true')
+            self.send_header('Access-Control-Max-Age', '600')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
         def do_GET(self):  # noqa: N802
             path = urlparse(self.path).path
+            if path == '/api/ping':
+                return self._json(200, {'ok': True, 'name': 'scout', 'map_session': getattr(node, 'map_session', None)})
             if path == '/events':
                 return self._events()
             if path == '/map.png':
+                hub.last_client_activity = time.monotonic()   # polled by the operator site: keep the map subscribed
                 png = node.map_png()
+                return self._send(200, png, 'image/png') if png else self._send(204, b'', 'image/png')
+            if path == '/map_color.png':
+                mode = parse_qs(urlparse(self.path).query).get('mode', ['height'])[0]
+                png = node.map_color_png('photo' if mode == 'photo' else 'height')
                 return self._send(200, png, 'image/png') if png else self._send(204, b'', 'image/png')
             if path in ('/image/color.jpg', '/image/depth.jpg'):
                 kind = path[7:12]
                 hub.img_wanted[kind] = time.monotonic() + 5.0
+                pal = parse_qs(urlparse(self.path).query).get('p', [''])[0]
+                if kind == 'depth' and pal in DEPTH_PALETTES:
+                    node.depth_palette = pal
                 jpg = hub.img_jpg[kind]
                 return self._send(200, jpg, 'image/jpeg') if jpg else self._send(204, b'', 'image/jpeg')
             if path == '/api/state':

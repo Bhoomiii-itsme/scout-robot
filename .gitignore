@@ -26,3 +26,5 @@ logs/
 *.onnx
 robot_ws/src/scout_web/static/vosk/model.tar.gz
 robot_ws/src/scout_web/static/vosk/vosk.js
+# ESP-NOW bridge keys (copy secrets.example.h)
+robot_ws/src/scout_web/firmware/scout_espnow_bridge/secrets.h
