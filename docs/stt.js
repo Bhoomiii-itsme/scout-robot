@@ -17,7 +17,7 @@ STT.engines.web = {
       let fin = '', interim = '';
       for (let i = 0; i < e.results.length; i++) { (e.results[i].isFinal ? (fin += e.results[i][0].transcript) : (interim += e.results[i][0].transcript)); }
       STT.finalText = (fin + ' ' + interim).trim();
-      $('cmdText').value = STT.finalText;
+      $('cmdText').value = STT.finalText; $('cmdText').dataset.voice = '1';
     };
     r.onerror = (e) => {
       const why = { 'network': 'needs internet on this device (or the offline voice download)', 'not-allowed': 'microphone permission was refused', 'no-speech': 'heard nothing', 'language-not-supported': 'offline voice not installed for this language' }[e.error] || e.error;
@@ -39,8 +39,8 @@ STT.engines.vosk = {
     const ac = new AudioContext();
     const rec = new STT.voskModel.KaldiRecognizer(ac.sampleRate);
     let fin = '';
-    rec.on('result', (m) => { if (m.result.text) { fin = (fin + ' ' + m.result.text).trim(); STT.finalText = fin; $('cmdText').value = fin; } });
-    rec.on('partialresult', (m) => { if (m.result.partial) $('cmdText').value = (fin + ' ' + m.result.partial).trim(); });
+    rec.on('result', (m) => { if (m.result.text) { fin = (fin + ' ' + m.result.text).trim(); STT.finalText = fin; $('cmdText').value = fin; $('cmdText').dataset.voice = '1'; } });
+    rec.on('partialresult', (m) => { if (m.result.partial) $('cmdText').value = (fin + ' ' + m.result.partial).trim(); $('cmdText').dataset.voice = '1'; });
     const src = ac.createMediaStreamSource(stream), node = ac.createScriptProcessor(4096, 1, 1);
     node.onaudioprocess = (ev) => { try { rec.acceptWaveform(ev.inputBuffer); } catch (e) { /* ignore */ } };
     src.connect(node); node.connect(ac.destination);

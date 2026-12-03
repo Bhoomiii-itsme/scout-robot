@@ -34,6 +34,7 @@ RealSense L515 + ESP32 base, RTAB-Map SLAM, Nav2, a safety layer, an agent layer
   The release only matters when the robot is ARMED: `ARM_MOTORS=true` in `/etc/default/scout-robot` starts
   base_controller and cmd_vel_gate with `motors_enabled/enable_motion:=true require_release:=true`. Default is
   `ARM_MOTORS=false`: always locked. Test: `debug/test_release.py` (fake serial port, no wheels).
+- **Master lock** (on top of the arming): type `master lock on` / `master lock off` in the website's command box. ON keeps the motors locked whatever you answer; OFF lets yes/continue release them and STOP lock them. Spoken "master lock" is ignored. Saved on the robot in `debug/state/master_lock` (survives reboots; missing file = ON). Turning it off never moves the robot by itself: say or press "continue" afterwards.
 - **Map + depth on the site**: shown only when the robot reports a running map server (status token `N`) and
   this browser can actually load it (same Wi-Fi, or the USB link). On a radio-only link the card stays hidden.
   From the GitHub Pages site, Chrome asks once to allow local-network access; for `https://<jetson>:8443`

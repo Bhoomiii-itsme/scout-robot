@@ -27,6 +27,10 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
     E <Y|N|?>  answer the explore question (Y = start exploring, N = not yet, ? = ask me again)
     M <H|A>    mode: H = human monitoring (always allowed), A = autonomous (a motion command: refused while locked)
     Z RESET    start a new, empty map (/rtabmap/reset); the old database file is copied first (rtabmap.db.pre_reset_*)
+    L <ON|OFF> MASTER LOCK. ON = motors locked whatever the operator answers; OFF = yes/continue release them.
+               The site sends it only for text TYPED in the command box ("master lock on" / "master lock off"),
+               never for speech; Q text that mentions the master lock is refused here too. The state is saved
+               in master_lock_file and survives reboots; no file = ON.
 
     H          operator heartbeat (the site sends it every few seconds while connected)
 
@@ -58,6 +62,7 @@ from std_srvs.srv import Empty as EmptySrv
 
 from scout_web.command_filter import MotionGuard, clean_text
 import fcntl
+import re
 import glob
 import os
 import socket
@@ -97,6 +102,7 @@ class RadioLink(Node):
         p('web_port', 8080, ro)                # web_console port probed for the N (network) status token
         p('rtabmap_db', '/root/.ros/rtabmap.db', ro)   # copied before a map reset
         p('operator_timeout_s', 8.0, ro)       # release drops when the operator has been silent this long
+        p('master_lock_file', '/workspace/debug/state/master_lock', ro)   # 'on' / 'off'; missing = on
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
         self.guard = MotionGuard(bool(g('allow_motion_commands')))
@@ -128,6 +134,8 @@ class RadioLink(Node):
         self.last_reset = 0.0
         self.released = False
         self.op_seen = 0.0
+        self.master = self._load_master()
+        self.get_logger().warn(f'master lock {"ON (motors stay locked)" if self.master else "OFF"}')
         self.release_pub = self.create_publisher(Bool, '/motion/release', 10)
         self.create_timer(0.5, self.publish_release)
         self.explore_pub = self.create_publisher(Bool, '/explore/approved', LATCHED)
@@ -171,18 +179,51 @@ class RadioLink(Node):
         return not (self.gate == 'FORWARDING' and self.motors is True and time.monotonic() - self.motors_t <= 3.0)
 
     # ---------------------------------------------------------- operator release
+    def _load_master(self) -> bool:
+        try:
+            with open(str(self.g('master_lock_file'))) as f:
+                return f.read().strip().lower() != 'off'
+        except OSError:
+            return True
+
+    def set_master(self, on: bool):
+        path = str(self.g('master_lock_file'))
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + '.tmp', 'w') as f:
+                f.write('on\n' if on else 'off\n')
+            os.replace(path + '.tmp', path)
+        except OSError as exc:
+            self.get_logger().error(f'could not save the master lock to {path}: {exc}')
+            if not on:
+                self.send('K no master lock: could not save the setting on the robot')
+                return
+        self.master = on
+        self.get_logger().warn(f'master lock {"ON" if on else "OFF"} (typed by the operator)')
+        if on:
+            self.set_release(False, 'master lock on')
+            self.send('K ok master lock on')
+            self.send_text('R', 'Master lock ON: the motors stay locked even after "yes" or "continue". '
+                                'Type "master lock off" to undo.')
+        else:
+            self.released = False          # never moves at the moment of unlocking: a fresh yes/continue is needed
+            self.send('K ok master lock off')
+            self.send_text('R', 'Master lock OFF: "yes" / "continue" release the motors, STOP locks them.'
+                           + (' Say "continue" to drive now.' if self.explore == 'Y' else ''))
+        self.release_pub.publish(Bool(data=self.release_ok()))
+        self.send_status()
+
     def release_ok(self) -> bool:
-        return self.released and time.monotonic() - self.op_seen <= float(self.g('operator_timeout_s'))
+        return self.released and not self.master and time.monotonic() - self.op_seen <= float(self.g('operator_timeout_s'))
 
     def publish_release(self):
-        ok = self.release_ok()
-        if self.released and not ok:
+        if self.released and time.monotonic() - self.op_seen > float(self.g('operator_timeout_s')):
             self.released = False
             self.get_logger().warn('operator silent: motion release dropped (locked)')
             self.send_text('A', 'W Lost contact with the operator: motors locked. Say "continue" to go on.')
             if self.explore == 'Y':
                 self._set_explore('N')
-        self.release_pub.publish(Bool(data=ok))
+        self.release_pub.publish(Bool(data=self.release_ok()))
 
     def set_release(self, on: bool, why: str):
         if on != self.released:
@@ -262,7 +303,10 @@ class RadioLink(Node):
         holder.append(self.create_timer(sec, cb))
 
     def _report_release(self):
-        if self._locked():
+        if self.master:
+            self.send_text('R', 'Exploring approved, but the MASTER LOCK is on, so the motors stay locked. '
+                                'Type "master lock off" to allow driving.')
+        elif self._locked():
             self.send_text('R', 'Exploring approved, but the motors are still locked on the robot (not armed), '
                                 'so Scout stays still.')
         else:
@@ -300,7 +344,7 @@ class RadioLink(Node):
     def _maybe_status(self):
         if not hasattr(self, 'seq'):
             return
-        key = (self._locked(), self.gate, self.safety[:4], self.explore, self.net)
+        key = (self._locked(), self.master, self.gate, self.safety[:4], self.explore, self.net)
         if key != self.last_key:
             self.last_key = key
             self.send_status()
@@ -313,7 +357,7 @@ class RadioLink(Node):
         if self.pose:
             x, y, yaw, v = self.pose
             pos = f' P{x:.2f},{y:.2f},{yaw:.0f} V{v:.2f}'
-        self.send(f'S {self.seq} L{1 if self._locked() else 0} G{g} F{f} M{self.mode} E{self.explore} N{self.net}{pos}',
+        self.send(f'S {self.seq} L{1 if self._locked() else 0} G{g} F{f} M{self.mode} E{self.explore} B{1 if self.master else 0} N{self.net}{pos}',
                   front=True)
 
     # ---------------------------------------------------------- operator input
@@ -344,6 +388,10 @@ class RadioLink(Node):
         elif cmd == 'Z':
             if arg.strip().upper() == 'RESET':
                 self.reset_map()
+        elif cmd == 'L':
+            a = arg.strip().upper()
+            if a in ('ON', 'OFF'):
+                self.set_master(a == 'ON')
         elif cmd == 'D':
             self.trigger_pub.publish(Empty())
             self.send('K ok describe')
@@ -381,6 +429,9 @@ class RadioLink(Node):
         if True:
             text = clean_text(arg)
             if not text:
+                return
+            if re.search(r'master\s*-?\s*lock', text, re.I):
+                self.send('K no the master lock can only be changed by typing "master lock on/off" on the website')
                 return
             if text.lower().startswith(('stop', 'halt', 'freeze', 'abort')):
                 self.set_release(False, 'stop said')

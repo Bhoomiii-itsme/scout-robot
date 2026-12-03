@@ -33,6 +33,7 @@ function parseStatus(body) {
     else if (k === 'F') out.safety = { O: 'OK', S: 'STOP' }[v] || 'UNKNOWN';
     else if (k === 'M') out.mode = { A: 'AUTONOMOUS', H: 'HUMAN MONITORING' }[v] || 'UNKNOWN';
     else if (k === 'E') out.explore = { '-': 'NOT_READY', W: 'WAITING', Y: 'APPROVED', N: 'NOT_YET' }[v] || 'UNKNOWN';
+    else if (k === 'B') out.master = v === '1';
     else if (k === 'N') out.net = (v === '-' || !v) ? [] : v.split(',').filter((a) => /^[\d.]+$/.test(a));
     else if (k === 'P') { const p = v.split(',').map(Number); if (p.length === 3 && p.every(Number.isFinite)) out.pose = p; }
     else if (k === 'V') out.v = Number(v);
@@ -157,10 +158,18 @@ function addMsg(box, cls, text, t) {
   log.scrollTop = log.scrollHeight; return el;
 }
 let pendingMsg = null, stopRetry = null;
-function sendCommand(text) {
+function sendCommand(text, typed) {      // typed = true only for the command box, and only when really typed
   text = (text || '').trim().replace(/\s+/g, ' ').slice(0, 170);
   if (!text) return;
   if (!R.port) { addMsg('chat', 'blocked', `"${text}" not sent: connect the radio first.`); return; }
+  if (/master\s*-?\s*lock/i.test(text)) {     // the MASTER LOCK: typed only, never by voice
+    $('cmdText').value = '';
+    const m = text.match(/^master\s*-?\s*lock\s+(on|off)$/i);
+    if (!typed) { addMsg('chat', 'blocked', 'The master lock cannot be changed by voice. Type "master lock on" or "master lock off".'); return; }
+    if (!m) { addMsg('chat', 'blocked', 'Type exactly "master lock on" or "master lock off".'); return; }
+    sendAction('L ' + m[1].toUpperCase(), 'master lock ' + m[1].toLowerCase());
+    return;
+  }
   if (/^(stop|halt|freeze|abort)\b/i.test(text)) return sendStop();
   const yn = yesNo(text);
   if (yn && !$('askCard').hidden) { $('cmdText').value = ''; return answerExplore(yn === 'yes'); }   // spoken/typed answer to the question
@@ -221,6 +230,11 @@ function renderStatus() {
   const lb = $('lockBadge');
   lb.textContent = s.locked ? 'MOTORS LOCKED' : 'MOTORS RELEASED'; lb.className = 'badge' + (s.locked ? '' : ' warn');
   lb.title = s.locked ? 'Scout cannot drive' : 'Scout may drive. Press STOP or say "stop" to lock the motors.';
+  const mb = $('masterBadge');
+  mb.textContent = s.master === undefined ? 'MASTER ?' : s.master ? 'MASTER LOCK ON' : 'MASTER LOCK OFF';
+  mb.className = 'badge' + (s.master === false ? ' soft' : '');
+  mb.title = s.master ? 'Motors stay locked whatever you answer. Type "master lock off" to allow driving.'
+    : 'Yes / continue release the motors; STOP locks them. Type "master lock on" to lock them for good.';
   const sb = $('safetyBadge');
   sb.textContent = 'SAFETY ' + (s.safety || '?'); sb.className = 'badge ' + (s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? '' : 'warn');
   $('modeBadge').textContent = s.mode || 'MODE ?';
@@ -233,6 +247,7 @@ function renderStatus() {
     ['Pose', p ? `x ${p[0].toFixed(2)} m, y ${p[1].toFixed(2)} m, ${p[2].toFixed(0)}° <span class="muted">(odom)</span>` : '<span class="muted">unknown</span>'],
     ['Speed', s.v !== undefined ? `${s.v.toFixed(2)} m/s` : '—'],
     ['Motion gate', pill(s.gate === 'FORWARDING' ? 'warn' : s.gate === 'UNKNOWN' ? 'off' : 'bad', s.gate || '?')],
+    ['Master lock', s.master === undefined ? '?' : s.master ? pill('bad', 'ON: motors stay locked (type "master lock off")') : pill('ok', 'off: yes / continue release the motors')],
     ['Motors', s.locked ? pill('bad', 'locked: Scout cannot drive') : pill('warn', 'released: Scout may drive (STOP locks)')],
     ['Safety', pill(s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? 'bad' : 'off', s.safety || '?')],
     ['Mode', esc(s.mode || '?')],
@@ -380,7 +395,8 @@ $('resetYes').addEventListener('click', (e) => { e.preventDefault(); $('resetDlg
 $('resetNo').addEventListener('click', (e) => { e.preventDefault(); $('resetDlg').close(); });
 $('stopBtn').addEventListener('click', sendStop);
 $('describeBtn').addEventListener('click', () => { enqueue('D'); $('describeBtn').textContent = 'Asked…'; setTimeout(() => { $('describeBtn').textContent = 'Describe now'; }, 3000); });
-$('cmdForm').addEventListener('submit', (e) => { e.preventDefault(); sendCommand($('cmdText').value); });
+$('cmdText').addEventListener('input', (e) => { if (e.isTrusted && e.inputType) delete $('cmdText').dataset.voice; });
+$('cmdForm').addEventListener('submit', (e) => { e.preventDefault(); sendCommand($('cmdText').value, !$('cmdText').dataset.voice); delete $('cmdText').dataset.voice; });
 document.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => sendCommand(b.dataset.cmd)));
 $('clearAlerts').addEventListener('click', () => { $('alerts').innerHTML = '<span class="muted">No alerts.</span>'; });
 for (const [id, key] of [['baudSel', 'baud'], ['modeSel', 'mode'], ['addrIn', 'addr'], ['pinIn', 'pin'], ['gapIn', 'gap'], ['mapUrlIn', 'mapUrl']]) {

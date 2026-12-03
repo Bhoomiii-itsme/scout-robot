@@ -69,6 +69,8 @@ def parse_status(body: str) -> dict:
             out['mode'] = {'A': 'AUTONOMOUS_AGENT', 'H': 'HUMAN_MONITORING'}.get(v, 'UNKNOWN')
         elif k == 'E':
             out['explore'] = {'-': 'NOT_READY', 'W': 'WAITING', 'Y': 'APPROVED', 'N': 'NOT_YET'}.get(v, 'UNKNOWN')
+        elif k == 'B':
+            out['master_lock'] = v == '1'
         elif k == 'N':
             out['net'] = [] if v in ('', '-') else v.split(',')
         elif k == 'P':
