@@ -1,0 +1,50 @@
+# robot_localization EKF: fuses wheel encoders + L515 visual odometry + L515 gyro.
+# Publishes odom -> base_footprint TF and /odometry/filtered (consumed by RTAB-Map).
+# Config order: x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az
+ekf_filter_node:
+  ros__parameters:
+    frequency: 20.0
+    sensor_timeout: 0.2
+    smooth_lagged_data: true
+    history_length: 1.0
+    two_d_mode: true
+    publish_tf: true
+
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_footprint
+    world_frame: odom
+
+    # Wheel odometry: forward speed only (left side from LR encoder, right from RF/RR).
+    # Yaw rate is NOT used from wheels - skid-steer slip makes it unreliable.
+    odom0: /wheel/odom
+    odom0_config: [false, false, false,
+                   false, false, false,
+                   true,  false, false,
+                   false, false, false,
+                   false, false, false]
+    odom0_queue_size: 10
+
+    # Visual odometry (rtabmap rgbd_odometry): forward speed only (yaw rate comes from the gyro).
+    # Fused as velocities so a VO reset/jump cannot teleport the pose.
+    odom1: /vo
+    odom1_config: [false, false, false,
+                   false, false, false,
+                   true,  false, false,
+                   false, false, false,
+                   false, false, false]
+    odom1_queue_size: 5
+
+    # L515 gyro (yaw rate). Raw topic with unite_imu_method:=2.
+    # robot_localization reads imu0_config in the IMU message frame (camera_imu_optical_frame,
+    # z forward, y down), then rotates it to base_footprint. Base yaw is optical -y, so the old
+    # (false, false, true) fused the roll axis and two_d_mode threw it away: yaw stayed 0.
+    # All three rates on: robust to camera tilt; two_d_mode drops roll/pitch after the rotation.
+    imu0: /camera/imu
+    imu0_config: [false, false, false,
+                  false, false, false,
+                  false, false, false,
+                  true,  true,  true,
+                  false, false, false]
+    imu0_queue_size: 20
+    imu0_remove_gravitational_acceleration: false

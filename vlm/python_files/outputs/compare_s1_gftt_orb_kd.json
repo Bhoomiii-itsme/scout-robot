@@ -1,0 +1,41 @@
+{
+  "label": "s1_gftt_orb_kd",
+  "yolo": "yolov8s.pt",
+  "runs": 8,
+  "ram_before_mb": 2564,
+  "models": [
+    {
+      "key": "kd",
+      "model": "SmolVLM-256M distilled (response KD)",
+      "params_M": 256.5,
+      "load_s": 9.1,
+      "yolo_ms": {
+        "mean": 54,
+        "p50": 52,
+        "p90": 67
+      },
+      "vlm_ms": {
+        "mean": 2082,
+        "p50": 2270,
+        "p90": 2281
+      },
+      "total_ms": {
+        "mean": 2136,
+        "p50": 2321,
+        "p90": 2331
+      },
+      "tokens_per_s": 5.7,
+      "gpu_peak_alloc_mb": 664,
+      "ram_used_peak_mb": 4910,
+      "vo_hz_during": 10.6,
+      "color_hz_during": 14.8,
+      "captions": [
+        "[suitcase 0.25] In this image we can see a laptop and a microphone.",
+        "[suitcase 0.36] In this image we can see a laptop.",
+        "[laptop 0.96] In this image we can see a laptop on a table.",
+        "[suitcase 0.32] In this image we can see a laptop on the table.",
+        "[suitcase 0.38] In this image we can see a laptop and a pen."
+      ]
+    }
+  ]
+}

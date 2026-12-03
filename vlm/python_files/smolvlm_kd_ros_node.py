@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""YOLOv8s + distilled SmolVLM-256M (response KD) ROS 2 node. Final VLM for the Scout robot.
+
+Event-triggered, not back to back:
+  * YOLOv8s checks the newest frame every --detect_period seconds (~50 ms on the GPU).
+  * A caption runs when YOLO sees an object class (conf >= --trigger_conf) that was not
+    seen in the last --forget seconds, when something asks on /vlm/trigger, or when
+    --interval seconds pass with no caption (slow fallback). Never closer than --min_gap.
+  * The models load BEFORE any subscription, so the node can (and should) start before
+    Stage 1 / Nav2 and reserve its GPU memory first.
+
+Subscribes : /camera/color/image_raw, /camera/aligned_depth_to_color/image_raw, /vlm/trigger (Empty)
+Publishes  : /vlm/caption (String, same format as blip_ros_node.py)
+             caption=<text>; object=<class> box (x1,y1,x2,y2); distance_m=<m|unknown>; trigger=<why>
+Read-only for motion: it publishes nothing the base listens to.
+
+usage (vlm-transformer container):
+  source /opt/ros/humble/install/setup.bash
+  python3 smolvlm_kd_ros_node.py [--interval 30] [--detect_period 1.0] [--min_gap 3]
+"""
+# Patch for Jetson PyTorch builds without distributed support (as in test_smolvlm.py)
+import transformers.integrations.fsdp as _fsdp
+import transformers.generation.utils as _gu
+_fsdp.is_fsdp_managed_module = lambda module: False
+_gu.is_fsdp_managed_module = lambda module: False
+
+import argparse, os, threading, time
+import numpy as np
+import torch
+import torchvision
+from PIL import Image
+
+# Run only NMS on CPU (torchvision's CUDA NMS kernel doesn't match this GPU)
+_orig_nms = torchvision.ops.nms
+torchvision.ops.nms = lambda b, s, t: _orig_nms(b.cpu(), s.cpu(), t).to(b.device)
+
+from ultralytics import YOLO
+from transformers import AutoModelForVision2Seq, AutoProcessor
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image as ImageMsg
+from std_msgs.msg import Empty, String
+
+MODELS_DIR = "/workspace/vlm/models"
+YOLO_WEIGHTS = os.path.join(MODELS_DIR, "yolov8s.pt")
+VLM_PROCESSOR = os.path.join(MODELS_DIR, "smolvlm")   # KD model was saved without preprocessor files
+VLM_WEIGHTS = {"kd": os.path.join(MODELS_DIR, "smolvlm-256m-kd"),      # final model (default)
+               "smol500": os.path.join(MODELS_DIR, "smolvlm")}        # teacher, for comparison
+PROMPT = "Describe this image briefly."
+MAX_NEW_TOKENS = 40
+CONF, IMGSZ = 0.25, 640
+DEV, DT = "cuda", torch.float16
+
+
+def load_models(model_key):
+    weights = VLM_WEIGHTS[model_key]
+    for p in (YOLO_WEIGHTS, weights, VLM_PROCESSOR):
+        if not os.path.exists(p):
+            raise FileNotFoundError(p)
+    proc = AutoProcessor.from_pretrained(VLM_PROCESSOR)
+    proc.image_processor.do_image_splitting = False
+    proc.image_processor.size = {"longest_edge": proc.image_processor.max_image_size["longest_edge"]}
+    proc.image_seq_len = 64
+    # load on the CPU, then move once: device_map="cuda" hit NvMap ENOMEM on the Jetson
+    vlm = AutoModelForVision2Seq.from_pretrained(weights, torch_dtype=DT,
+                                                 low_cpu_mem_usage=True).to(DEV).eval()
+    msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": PROMPT}]}]
+    chat = proc.apply_chat_template(msgs, add_generation_prompt=True)
+    yolo = YOLO(YOLO_WEIGHTS)
+    # warm-up on a blank frame so CUDA kernels and memory are in place before ROS starts
+    blank = Image.new("RGB", (640, 480))
+    yolo.predict(blank, imgsz=IMGSZ, device=0, half=True, verbose=False)
+    caption(proc, vlm, chat, blank)
+    torch.cuda.synchronize()
+    return yolo, proc, vlm, chat
+
+
+def caption(proc, vlm, chat, img):
+    inp = proc(text=chat, images=[img], return_tensors="pt")
+    inp = {k: (v.to(DEV, DT) if v.is_floating_point() else v.to(DEV)) for k, v in inp.items()}
+    with torch.inference_mode():
+        out = vlm.generate(**inp, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
+    return proc.decode(out[0][inp["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+
+def to_rgb(msg):
+    a = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.step)[:, :msg.width * 3]
+    a = a.reshape(msg.height, msg.width, 3)
+    if msg.encoding == "bgr8":
+        a = a[:, :, ::-1]
+    return Image.fromarray(np.ascontiguousarray(a), "RGB")
+
+
+def to_metres(msg):
+    if msg.encoding == "16UC1":
+        a = np.frombuffer(msg.data, dtype=np.uint16).reshape(msg.height, msg.step // 2)[:, :msg.width]
+        return a.astype(np.float32) * 0.001
+    if msg.encoding == "32FC1":
+        return np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, :msg.width]
+    return None
+
+
+def box_distance(depth_m, x1, y1, x2, y2):
+    """Median depth of the centre 20 % of the box (same idea as blip_ros_node.py)."""
+    if depth_m is None:
+        return None
+    h, w = depth_m.shape[:2]
+    x1, x2 = max(0, min(x1, w - 1)), max(1, min(x2, w))
+    y1, y2 = max(0, min(y1, h - 1)), max(1, min(y2, h))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    bw, bh = x2 - x1, y2 - y1
+    patch = depth_m[y1 + int(bh * 0.4):max(y2 - int(bh * 0.4), y1 + int(bh * 0.4) + 1),
+                    x1 + int(bw * 0.4):max(x2 - int(bw * 0.4), x1 + int(bw * 0.4) + 1)]
+    patch = patch[np.isfinite(patch) & (patch > 0)]
+    return float(np.median(patch)) if patch.size else None
+
+
+class KdVlmNode(Node):
+    def __init__(self, a, models, load_s):
+        super().__init__("scout_vlm_kd")
+        self.a = a
+        self.yolo, self.proc, self.vlm, self.chat = models
+        self.get_logger().info(
+            f"{a.model}: models ready in {load_s:.1f}s, GPU reserved {torch.cuda.memory_reserved() / 2**20:.0f} MB")
+        self.pub = self.create_publisher(String, "/vlm/caption", 10)
+        # callbacks only keep the newest raw message; decoding happens in the worker, when needed
+        self.lock = threading.Lock()
+        self.rgb = self.depth = None
+        self.asked = threading.Event()
+        self.stopping = threading.Event()
+        self.create_subscription(ImageMsg, "/camera/color/image_raw", self.on_rgb, qos_profile_sensor_data)
+        self.create_subscription(ImageMsg, "/camera/aligned_depth_to_color/image_raw",
+                                 self.on_depth, qos_profile_sensor_data)
+        self.create_subscription(Empty, "/vlm/trigger", lambda _m: self.asked.set(), 10)
+        self.seen = {}           # class name -> last time seen (monotonic)
+        self.worker = threading.Thread(target=self.loop, daemon=True)
+        self.worker.start()
+
+    def on_rgb(self, msg):
+        with self.lock:
+            self.rgb = msg
+
+    def on_depth(self, msg):
+        with self.lock:
+            self.depth = msg
+
+    def loop(self):
+        a = self.a
+        last_cap = time.monotonic() - a.interval + a.first_after   # first fallback caption soon after start
+        while not self.stopping.wait(a.detect_period):
+            with self.lock:
+                rgb, depth = self.rgb, self.depth
+            if rgb is None or rgb.encoding not in ("rgb8", "bgr8"):
+                continue
+            try:
+                img = to_rgb(rgb)
+                t0 = time.perf_counter()
+                r = self.yolo.predict(img, conf=CONF, imgsz=IMGSZ, device=0, half=True, verbose=False)[0]
+                yolo_ms = 1000 * (time.perf_counter() - t0)
+                now = time.monotonic()
+                names = []
+                if r.boxes is not None:
+                    for c, cf in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist()):
+                        if cf >= a.trigger_conf:
+                            names.append(r.names[int(c)])
+                new = sorted({n for n in names if now - self.seen.get(n, -1e9) > a.forget})
+                for n in names:
+                    self.seen[n] = now
+                why = None
+                if self.asked.is_set():
+                    why = "request"
+                elif new:
+                    why = "new:" + ",".join(new)
+                elif now - last_cap >= a.interval:
+                    why = "timer"
+                if why is None or now - last_cap < a.min_gap:
+                    continue
+                self.asked.clear()
+
+                crop, label, dist = img, "full image (no detections)", None
+                if r.boxes is not None and len(r.boxes):
+                    xyxy = r.boxes.xyxy.cpu().numpy()
+                    i = int(((xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])).argmax())
+                    x1, y1, x2, y2 = [int(v) for v in xyxy[i]]
+                    crop = img.crop((x1, y1, x2, y2))
+                    label = f"{r.names[int(r.boxes.cls[i])]} box ({x1},{y1},{x2},{y2})"
+                    if depth is not None and (depth.height, depth.width) == (rgb.height, rgb.width):
+                        dist = box_distance(to_metres(depth), x1, y1, x2, y2)
+                t1 = time.perf_counter()
+                text = caption(self.proc, self.vlm, self.chat, crop)
+                vlm_ms = 1000 * (time.perf_counter() - t1)
+                last_cap = time.monotonic()
+                d = f"{dist:.2f}" if dist is not None else "unknown"
+                self.pub.publish(String(data=f"caption={text}; object={label}; distance_m={d}; trigger={why}"))
+                self.get_logger().info(
+                    f"[{why}] yolo {yolo_ms:.0f} ms, vlm {vlm_ms:.0f} ms | {label} @ {d} m | {text}")
+            except Exception as exc:   # keep the node alive; one bad frame shouldn't stop captions
+                self.get_logger().error(f"inference failed: {exc}")
+
+    def destroy_node(self):
+        self.stopping.set()
+        self.worker.join(timeout=5.0)
+        super().destroy_node()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--interval", type=float, default=30.0, help="fallback caption every N s (default 30)")
+    ap.add_argument("--detect_period", type=float, default=1.0, help="YOLO check every N s (default 1)")
+    ap.add_argument("--min_gap", type=float, default=3.0, help="never caption closer than N s (default 3)")
+    ap.add_argument("--forget", type=float, default=30.0,
+                    help="a class counts as new if unseen for N s (default 30)")
+    ap.add_argument("--trigger_conf", type=float, default=0.5, help="YOLO confidence to trigger (default 0.5)")
+    ap.add_argument("--model", choices=sorted(VLM_WEIGHTS), default="kd",
+                    help="kd = distilled SmolVLM-256M (default), smol500 = SmolVLM-500M teacher")
+    ap.add_argument("--first_after", type=float, default=5.0, help="first fallback caption after N s")
+    a, ros_args = ap.parse_known_args()
+    t = time.perf_counter()
+    models = load_models(a.model)          # before rclpy: reserve GPU memory before the robot stack grows
+    load_s = time.perf_counter() - t
+    rclpy.init(args=ros_args)
+    node = KdVlmNode(a, models, load_s)
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

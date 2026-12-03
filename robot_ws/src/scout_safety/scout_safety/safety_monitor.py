@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Safety monitor: decides when the robot must not move, and says so on /safety/stop.
+
+Publishes
+  /safety/stop    std_msgs/Bool   10 Hz. True = STOP. cmd_vel_gate blocks all motion while True,
+                                  and treats this topic going silent as STOP. goal_mux rejects
+                                  new goals and cancels the active one.
+  /safety/status  std_msgs/String latched, on change: "OK" or "STOP: reason; reason"
+
+Checks (each can be switched off with its parameter)
+  floor drop   (floor_check)   Depth rows where a LEVEL camera at camera_height must see the floor
+                               0.35-0.9 m ahead, inside the robot's width. If many pixels there read
+                               much FARTHER than the floor (stairs / ledge / hole) -> STOP after
+                               drop_frames consecutive frames. Optionally also when almost no pixel
+                               returns (invalid_is_drop; L515 returns 0 over a void, but also on
+                               some black/shiny floors -> errs on the safe side).
+  blind camera (depth_timeout_s) no depth image -> the floor cannot be checked -> STOP.
+  localisation (odom_timeout_s, tf_timeout_s) /odometry/filtered silent, or odom->base_link TF stale.
+  battery      (min_voltage / min_percentage) only if a sensor_msgs/BatteryState arrives on
+                               battery_topic. TODO: VERIFY - the robot has no battery telemetry yet
+                               (the ESP32 does not report voltage); require_battery:=true makes a
+                               missing battery topic a STOP.
+Starts in STOP until the first depth image and odometry arrive (fail-safe).
+"""
+import math
+import time
+
+import numpy as np
+import rclpy
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import BatteryState, CameraInfo, Image
+from std_msgs.msg import Bool, String
+from tf2_ros import Buffer, TransformException, TransformListener
+
+
+def floor_drop_metrics(depth_m, fx, fy, cx, cy, cam_h, half_width, z_min, z_max, drop_ratio, step=4):
+    """Return (drop_fraction, invalid_fraction, n_checked) over the floor band.
+
+    depth_m: HxW float array in metres (0 = no return). Level camera assumed:
+    a floor pixel in row v (below cy) is at depth z = cam_h * fy / (v - cy).
+    """
+    h, w = depth_m.shape
+    v0 = int(math.ceil(cy + cam_h * fy / z_max))
+    v1 = int(math.floor(cy + cam_h * fy / z_min))
+    v0, v1 = max(v0, 0), min(v1, h - 1)
+    n = drop = invalid = 0
+    for v in range(v0, v1 + 1, step):
+        z_exp = cam_h * fy / (v - cy)
+        du = int(half_width * fx / z_exp)
+        u0, u1 = max(int(cx - du), 0), min(int(cx + du), w - 1)
+        row = depth_m[v, u0:u1 + 1:step]
+        n += row.size
+        invalid += int(np.count_nonzero(row <= 0.0))
+        drop += int(np.count_nonzero(row > z_exp * (1.0 + drop_ratio) + 0.05))
+    if n == 0:
+        return 0.0, 1.0, 0
+    return drop / n, invalid / n, n
+
+
+class SafetyMonitor(Node):
+    def __init__(self):
+        super().__init__('safety_monitor')
+        d = self.declare_parameter
+        d('depth_topic', '/camera/aligned_depth_to_color/image_raw')
+        d('camera_info_topic', '/camera/color/camera_info')
+        d('odom_topic', '/odometry/filtered')
+        d('battery_topic', '/battery_state')
+        d('odom_frame', 'odom')
+        d('base_frame', 'base_link')
+        d('floor_check', True)
+        d('camera_height', 0.1095)     # m, lens above floor (URDF: 0.0415 + 0.068)
+        d('robot_half_width', 0.12)    # m, from the URDF footprint
+        d('floor_z_min', 0.35)         # m, L515 is unreliable closer than ~0.3 m
+        d('floor_z_max', 0.90)
+        d('drop_ratio', 0.5)           # pixel deeper than floor*(1+ratio)+5cm counts as "drop"
+        d('drop_fraction', 0.30)       # this share of floor-band pixels => drop
+        d('invalid_is_drop', True)
+        d('invalid_fraction', 0.85)
+        d('drop_frames', 3)            # consecutive frames before STOP
+        d('check_hz', 5.0)
+        d('depth_timeout_s', 1.0)
+        d('odom_timeout_s', 0.5)
+        d('tf_timeout_s', 0.5)
+        d('min_voltage', 0.0)          # 0 = off
+        d('min_percentage', 0.0)       # 0 = off (BatteryState.percentage is 0..1)
+        d('require_battery', False)
+        g = lambda n: self.get_parameter(n).value  # noqa: E731
+        self.p = {n: g(n) for n in ('floor_check', 'camera_height', 'robot_half_width', 'floor_z_min',
+                                    'floor_z_max', 'drop_ratio', 'drop_fraction', 'invalid_is_drop',
+                                    'invalid_fraction', 'drop_frames', 'check_hz', 'depth_timeout_s',
+                                    'odom_timeout_s', 'tf_timeout_s', 'min_voltage', 'min_percentage',
+                                    'require_battery', 'odom_frame', 'base_frame')}
+
+        self.K = None
+        self.last_depth = None
+        self.last_depth_check = 0.0
+        self.drop_count = 0
+        self.floor_reason = ''
+        self.floor_metrics = (0.0, 0.0, 0)
+        self.last_odom = None
+        self.battery = None   # (time, voltage, percentage)
+
+        self.create_subscription(CameraInfo, g('camera_info_topic'), self.on_info, qos_profile_sensor_data)
+        self.create_subscription(Image, g('depth_topic'), self.on_depth, qos_profile_sensor_data)
+        self.create_subscription(Odometry, g('odom_topic'), self.on_odom, 10)
+        self.create_subscription(BatteryState, g('battery_topic'), self.on_battery, 10)
+        self.tf = Buffer()
+        self.tfl = TransformListener(self.tf, self)
+
+        self.stop_pub = self.create_publisher(Bool, '/safety/stop', 10)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.status_pub = self.create_publisher(String, '/safety/status', latched)
+        self.last_status = None
+        self.create_timer(0.1, self.tick)
+        self.get_logger().info('safety_monitor up (starts in STOP until depth + odometry arrive)')
+
+    # ---------------------------------------------------------------- inputs
+    def on_info(self, msg):
+        k = msg.k
+        if k[0] > 0 and k[4] > 0:
+            self.K = (k[0], k[4], k[2], k[5])
+
+    def on_odom(self, msg):
+        self.last_odom = time.monotonic()
+
+    def on_battery(self, msg):
+        self.battery = (time.monotonic(), msg.voltage, msg.percentage)
+
+    def on_depth(self, msg):
+        now = time.monotonic()
+        self.last_depth = now
+        if not self.p['floor_check'] or self.K is None:
+            return
+        if now - self.last_depth_check < 1.0 / max(self.p['check_hz'], 0.1):
+            return
+        self.last_depth_check = now
+        if msg.encoding not in ('16UC1', 'mono16', '32FC1'):
+            self.floor_reason = f'unsupported depth encoding {msg.encoding}'
+            return
+        if msg.encoding == '32FC1':
+            depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, :msg.width]
+            depth = np.nan_to_num(depth, nan=0.0)
+        else:
+            dt = np.dtype('>u2') if msg.is_bigendian else np.dtype('<u2')
+            depth = np.frombuffer(msg.data, dtype=dt).reshape(msg.height, msg.step // 2)[:, :msg.width]
+            depth = depth.astype(np.float32) * 0.001
+        fx, fy, cx, cy = self.K
+        drop, invalid, n = floor_drop_metrics(depth, fx, fy, cx, cy, self.p['camera_height'],
+                                              self.p['robot_half_width'], self.p['floor_z_min'],
+                                              self.p['floor_z_max'], self.p['drop_ratio'])
+        self.floor_metrics = (drop, invalid, n)
+        bad = (n == 0 or drop >= self.p['drop_fraction'] or
+               (self.p['invalid_is_drop'] and invalid >= self.p['invalid_fraction']))
+        self.drop_count = self.drop_count + 1 if bad else 0
+        if self.drop_count >= self.p['drop_frames']:
+            # stable text (no percentages) so /safety/status only changes when the reason does;
+            # the numbers are in the log line
+            if n == 0:
+                self.floor_reason = 'floor not checkable (band outside the image)'
+            elif drop >= self.p['drop_fraction']:
+                self.floor_reason = 'floor drop ahead (floor farther than expected)'
+            else:
+                self.floor_reason = 'floor drop ahead (no depth return where the floor should be)'
+        else:
+            self.floor_reason = ''
+
+    # ---------------------------------------------------------------- decide
+    def reasons(self):
+        now = time.monotonic()
+        r = []
+        if self.last_depth is None:
+            r.append('waiting for depth image')
+        elif now - self.last_depth > self.p['depth_timeout_s']:
+            r.append(f'camera blind (no depth for {now - self.last_depth:.1f}s)')
+        elif self.p['floor_check'] and self.K is None:
+            r.append('waiting for camera_info')
+        elif self.floor_reason:
+            r.append(self.floor_reason)
+        if self.last_odom is None:
+            r.append('waiting for odometry')
+        elif now - self.last_odom > self.p['odom_timeout_s']:
+            r.append(f'localisation lost (odometry silent {now - self.last_odom:.1f}s)')
+        try:
+            t = self.tf.lookup_transform(self.p['odom_frame'], self.p['base_frame'], Time())
+            age = (self.get_clock().now() - Time.from_msg(t.header.stamp)).nanoseconds * 1e-9
+            if age > self.p['tf_timeout_s']:
+                r.append(f'localisation lost ({self.p["odom_frame"]}->{self.p["base_frame"]} TF {age:.1f}s old)')
+        except TransformException:
+            r.append(f'localisation lost (no {self.p["odom_frame"]}->{self.p["base_frame"]} TF)')
+        if self.battery is None:
+            if self.p['require_battery']:
+                r.append('no battery reading')
+        else:
+            _, v, pct = self.battery
+            if self.p['min_voltage'] > 0.0 and v == v and v < self.p['min_voltage']:
+                r.append(f'battery low ({v:.2f} V)')
+            if self.p['min_percentage'] > 0.0 and pct == pct and pct < self.p['min_percentage']:
+                r.append(f'battery low ({pct:.0%})')
+        return r
+
+    def tick(self):
+        r = self.reasons()
+        self.stop_pub.publish(Bool(data=bool(r)))
+        status = 'OK' if not r else 'STOP: ' + '; '.join(r)
+        if status != self.last_status:
+            self.last_status = status
+            self.status_pub.publish(String(data=status))
+            drop, invalid, n = self.floor_metrics
+            line = f'safety: {status}  [floor band: far {drop:.0%}, no-return {invalid:.0%}, {n} px]'
+            if r:  # separate call sites: rclpy forbids one call site switching severity
+                self.get_logger().warn(line)
+            else:
+                self.get_logger().info(line)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = SafetyMonitor()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            node.stop_pub.publish(Bool(data=True))
+        except Exception:
+            pass
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

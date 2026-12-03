@@ -1,0 +1,41 @@
+{
+  "label": "s1_gftt_blip",
+  "yolo": "yolov8s.pt",
+  "runs": 10,
+  "ram_before_mb": 2811,
+  "models": [
+    {
+      "key": "blip",
+      "model": "BLIP-Large",
+      "params_M": 469.7,
+      "load_s": 18.1,
+      "yolo_ms": {
+        "mean": 49,
+        "p50": 49,
+        "p90": 64
+      },
+      "vlm_ms": {
+        "mean": 1194,
+        "p50": 1195,
+        "p90": 1289
+      },
+      "total_ms": {
+        "mean": 1243,
+        "p50": 1245,
+        "p90": 1333
+      },
+      "tokens_per_s": 11.7,
+      "gpu_peak_alloc_mb": 1072,
+      "ram_used_peak_mb": 5119,
+      "vo_hz_during": 7.1,
+      "color_hz_during": 14.8,
+      "captions": [
+        "[laptop 0.96] there is a laptop computer sitting on a desk with a mouse",
+        "[laptop 0.96] there is a laptop computer sitting on a desk with a mouse",
+        "[laptop 0.97] there is a laptop computer sitting on a desk with a mouse",
+        "[laptop 0.96] there is a laptop computer sitting on a desk with a mouse",
+        "[laptop 0.96] there is a laptop computer sitting on a desk with a mouse"
+      ]
+    }
+  ]
+}

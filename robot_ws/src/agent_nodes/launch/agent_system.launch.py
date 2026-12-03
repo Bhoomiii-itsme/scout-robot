@@ -1,0 +1,51 @@
+"""Agent layer: decision_node, action_node, query_node, alert_node, goal_mux.
+
+    /semantic_descriptions (VLM) -> decision_node -> /agent_decisions -> action_node -> /agent/navigate_to_pose --\\
+    /user_query (operator)       -> query_node  -------------------------------------> /operator/navigate_to_pose -+-> goal_mux -> Nav2 /navigate_to_pose
+    (later) explore_lite         ------------------------------------------------------> /explore/navigate_to_pose -/
+    alert_node -> /alerts        (also reports /safety/status stops)
+
+Run AFTER Stage 1 and nav2_scout:
+    ros2 launch agent_nodes agent_system.launch.py                 # map_frame:=odom (Nav2 no-map mode)
+map_frame MUST equal Nav2's global frame (nav2_scout mode:=odom -> odom, mode:=map -> map).
+Motion still needs cmd_vel_gate (enable_motion) AND base_controller (motors_enabled) unlocked.
+"""
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+
+def action_remap(src, dst):
+    # Humble does not remap an action name itself (rcl_action ignores the rule), only the
+    # topics/services underneath it, so remap all five of them.
+    parts = ("_action/send_goal", "_action/cancel_goal", "_action/get_result", "_action/feedback", "_action/status")
+    return [(f"{src}/{p}", f"{dst}/{p}") for p in parts]
+
+def generate_launch_description():
+    mode = LaunchConfiguration("initial_mode")
+    map_frame = LaunchConfiguration("map_frame")
+    common = {"initial_mode": mode, "map_frame": map_frame, "base_frame": "base_link"}
+    return LaunchDescription([
+        # Start in HUMAN_MONITORING; say "switch to autonomous mode" on /user_query to change.
+        DeclareLaunchArgument("initial_mode", default_value="HUMAN_MONITORING"),
+        DeclareLaunchArgument("map_frame", default_value="odom",
+                              description="frame goals are expressed in: odom (Nav2 no-map mode, default) or map"),
+        DeclareLaunchArgument("use_goal_mux", default_value="true",
+                              description="false only if Nav2 is not running and you want the nodes alone"),
+        Node(package="agent_nodes", executable="decision_node", name="decision_node",
+             output="screen", parameters=[common]),
+        Node(package="agent_nodes", executable="action_node", name="action_node",
+             output="screen", parameters=[common],
+             remappings=action_remap("navigate_to_pose", "/agent/navigate_to_pose")),
+        Node(package="agent_nodes", executable="query_node", name="query_node",
+             output="screen", parameters=[{"map_frame": map_frame, "base_frame": "base_link"}],
+             remappings=action_remap("navigate_to_pose", "/operator/navigate_to_pose")),
+        Node(package="agent_nodes", executable="alert_node", name="alert_node",
+             output="screen", parameters=[{"initial_mode": mode}]),
+        Node(package="agent_nodes", executable="goal_mux", name="goal_mux", output="screen",
+             condition=IfCondition(LaunchConfiguration("use_goal_mux")),
+             parameters=[{"nav2_action": "/navigate_to_pose"}]),
+    ])

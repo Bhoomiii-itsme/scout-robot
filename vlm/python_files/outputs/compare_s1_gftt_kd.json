@@ -1,0 +1,41 @@
+{
+  "label": "s1_gftt_kd",
+  "yolo": "yolov8s.pt",
+  "runs": 10,
+  "ram_before_mb": 2642,
+  "models": [
+    {
+      "key": "kd",
+      "model": "SmolVLM-256M distilled (response KD)",
+      "params_M": 256.5,
+      "load_s": 10.7,
+      "yolo_ms": {
+        "mean": 54,
+        "p50": 50,
+        "p90": 88
+      },
+      "vlm_ms": {
+        "mean": 2409,
+        "p50": 2413,
+        "p90": 2478
+      },
+      "total_ms": {
+        "mean": 2463,
+        "p50": 2477,
+        "p90": 2521
+      },
+      "tokens_per_s": 5.4,
+      "gpu_peak_alloc_mb": 664,
+      "ram_used_peak_mb": 5042,
+      "vo_hz_during": 10.5,
+      "color_hz_during": 14.7,
+      "captions": [
+        "[laptop 0.96] In this image we can see a laptop on a table.",
+        "[laptop 0.97] In this image we can see a laptop on a table.",
+        "[laptop 0.96] In this image we can see a laptop on a table.",
+        "[laptop 0.96] In this image we can see a laptop on a table.",
+        "[laptop 0.97] In this image we can see a laptop on a table."
+      ]
+    }
+  ]
+}

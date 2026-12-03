@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# CONTAINER: bring the no-motion stack up / down for inspection. Both motion locks stay ON.
+#   bash /workspace/debug/stack.sh up [nav2|agent]   |   bash /workspace/debug/stack.sh down
+source /workspace/robot_ws/install/setup.bash
+D=/workspace/logs/stack; mkdir -p $D
+case "$1" in
+up)
+  [ -n "$(pgrep -f 'ros2 launch')" ] && { echo "already running:"; pgrep -af 'ros2 launch'; exit 1; }
+  setsid ros2 launch robot_base stage1_slam.launch.py motors_enabled:=false $STAGE1_ARGS > $D/stage1.log 2>&1 & echo $! > $D/stage1.pid
+  sleep 45
+  setsid ros2 launch nav2_scout nav2_scout.launch.py mode:=odom enable_motion:=false > $D/nav2.log 2>&1 & echo $! > $D/nav2.pid
+  if [ "$2" = agent ]; then sleep 30
+    setsid ros2 launch agent_nodes agent_system.launch.py map_frame:=odom > $D/agent.log 2>&1 & echo $! > $D/agent.pid; fi
+  echo up;;
+down)
+  for n in agent nav2 stage1; do [ -f $D/$n.pid ] && { kill -INT -- -$(cat $D/$n.pid) 2>/dev/null; rm $D/$n.pid; sleep 8; }; done
+  pkill -TERM -f "agent_nodes/lib|scout_safety/lib|nav2_|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|robot_base/base_controller|rtabmap|robot_state_publisher|realsense2_camera_node|ekf_node" 2>/dev/null; sleep 2
+  left=$(pgrep -af "agent_nodes/lib|scout_safety/lib|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|base_controller|rtabmap|realsense2_camera_node|ekf_node|robot_state_publisher|ros2 launch" | grep -v pgrep)
+  [ -z "$left" ] && echo "all stopped" || echo "STILL RUNNING: $left";;
+esac

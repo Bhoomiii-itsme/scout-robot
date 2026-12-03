@@ -1,0 +1,80 @@
+"""LoRa line protocol shared by the robot (lora_link node) and the operator app. Pure Python, no ROS.
+
+One ASCII line per packet:  <body>*XX   (XX = XOR of the body bytes, two hex digits).
+See lora_link.py for the message types.
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+
+def checksum(body: str) -> str:
+    c = 0
+    for ch in body.encode('ascii', 'replace'):
+        c ^= ch
+    return f'{c:02X}'
+
+
+def frame(body: str, max_line: int = 200) -> str:
+    body = body.encode('ascii', 'replace').decode('ascii').replace('*', ' ').replace('\n', ' ').replace('\r', ' ')
+    body = body[:max_line - 3]
+    return f'{body}*{checksum(body)}'
+
+
+def unframe(line: str) -> Optional[str]:
+    line = line.strip()
+    if len(line) < 4 or line[-3] != '*':
+        return None
+    body, cs = line[:-3], line[-2:]
+    return body if checksum(body) == cs.upper() else None
+
+
+def rylr_send(address: int, line: str) -> bytes:
+    """REYAX RYLR89x/RYLR998 AT framing."""
+    data = line.encode('ascii')
+    return f'AT+SEND={int(address)},{len(data)},'.encode() + data + b'\r\n'
+
+
+def rylr_parse(raw: str):
+    """'+RCV=<addr>,<len>,<data>,<rssi>,<snr>' -> (data, rssi) or (None, None)."""
+    raw = raw.strip()
+    if not raw.startswith('+RCV='):
+        return None, None
+    parts = raw[5:].split(',')
+    if len(parts) < 5:
+        return None, None
+    try:
+        rssi = int(parts[-2])
+    except ValueError:
+        rssi = None
+    return ','.join(parts[2:-2]), rssi
+
+
+def parse_status(body: str) -> dict:
+    """'S 12 L1 GL FO MH P1.20,-0.40,90 V0.00' -> dict."""
+    out = {}
+    toks = body.split()
+    if len(toks) > 1:
+        out['seq'] = toks[1]
+    for t in toks[2:]:
+        k, v = t[0], t[1:]
+        if k == 'L':
+            out['locked'] = v == '1'
+        elif k == 'G':
+            out['gate'] = {'L': 'LOCKED', 'F': 'FORWARDING', 'S': 'STOPPED'}.get(v, 'UNKNOWN')
+        elif k == 'F':
+            out['safety'] = {'O': 'OK', 'S': 'STOP'}.get(v, 'UNKNOWN')
+        elif k == 'M':
+            out['mode'] = {'A': 'AUTONOMOUS_AGENT', 'H': 'HUMAN_MONITORING'}.get(v, 'UNKNOWN')
+        elif k == 'P':
+            try:
+                x, y, yaw = (float(a) for a in v.split(','))
+                out['pose'] = [x, y, yaw]
+            except ValueError:
+                pass
+        elif k == 'V':
+            try:
+                out['v'] = float(v)
+            except ValueError:
+                pass
+    return out

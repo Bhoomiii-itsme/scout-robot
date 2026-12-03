@@ -1,0 +1,227 @@
+/* Scout operator site: talks to the robot over a LoRa radio plugged into THIS computer (Web Serial).
+   Protocol: see robot_ws/src/scout_web/scout_web/lora_link.py. One ASCII line per packet, "<body>*XX".
+   Motion is decided on the robot: it refuses motion text while either motor lock is on. */
+'use strict';
+const $ = (id) => document.getElementById(id);
+const S = { state: { config: {} }, status: null, statusAt: 0, lastRx: 0, rssi: null };
+const LS = (k, d) => localStorage.getItem('scoutOp.' + k) ?? d;
+const setLS = (k, v) => localStorage.setItem('scoutOp.' + k, v);
+const fmtT = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function notice(html) { const n = $('notice'); if (!html) { n.hidden = true; return; } n.innerHTML = html; n.hidden = false; }
+
+/* ------------------------------------------------------------ protocol */
+function checksum(body) { let c = 0; for (const b of new TextEncoder().encode(body)) c ^= b; return c.toString(16).toUpperCase().padStart(2, '0'); }
+function frame(body) {
+  body = body.replace(/[^\x20-\x7E]/g, '?').replace(/\*/g, ' ').slice(0, 197);
+  return `${body}*${checksum(body)}`;
+}
+function unframe(line) {
+  line = line.trim();
+  if (line.length < 4 || line[line.length - 3] !== '*') return null;
+  const body = line.slice(0, -3);
+  return checksum(body) === line.slice(-2).toUpperCase() ? body : null;
+}
+function parseStatus(body) {
+  const out = {}; const t = body.split(/\s+/);
+  out.seq = t[1];
+  for (const tok of t.slice(2)) {
+    const k = tok[0], v = tok.slice(1);
+    if (k === 'L') out.locked = v === '1';
+    else if (k === 'G') out.gate = { L: 'LOCKED', F: 'FORWARDING', S: 'STOPPED' }[v] || 'UNKNOWN';
+    else if (k === 'F') out.safety = { O: 'OK', S: 'STOP' }[v] || 'UNKNOWN';
+    else if (k === 'M') out.mode = { A: 'AUTONOMOUS', H: 'HUMAN MONITORING' }[v] || 'UNKNOWN';
+    else if (k === 'P') { const p = v.split(',').map(Number); if (p.length === 3 && p.every(Number.isFinite)) out.pose = p; }
+    else if (k === 'V') out.v = Number(v);
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------ radio (Web Serial) */
+const R = { port: null, writer: null, reader: null, queue: [], lastTx: 0, pumping: false };
+async function connectRadio() {
+  if (!('serial' in navigator)) {
+    notice('This browser cannot reach USB serial devices. Use <b>Chrome or Edge</b> on a computer (Web Serial).');
+    return;
+  }
+  if (R.port) return disconnectRadio();
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: Number($('baudSel').value) });
+    R.port = port;
+    R.writer = port.writable.getWriter();
+    $('connectBtn').textContent = 'Disconnect';
+    $('pingBtn').disabled = false; $('describeBtn').disabled = false;
+    $('conn').textContent = 'radio connected · waiting for the robot';
+    if ($('modeSel').value === 'rylr') await rawWrite('AT\r\n');
+    readLoop(port);
+    enqueue('?');
+  } catch (e) {
+    if (e.name !== 'NotFoundError') notice('Could not open the radio: ' + esc(e.message));
+  }
+}
+async function disconnectRadio() {
+  const p = R.port; R.port = null;
+  try { if (R.reader) await R.reader.cancel(); } catch (e) { /* ignore */ }
+  try { R.writer.releaseLock(); } catch (e) { /* ignore */ }
+  try { await p.close(); } catch (e) { /* ignore */ }
+  $('connectBtn').textContent = 'Connect radio'; $('pingBtn').disabled = true; $('describeBtn').disabled = true;
+  $('conn').textContent = 'radio not connected';
+}
+async function readLoop(port) {
+  const dec = new TextDecoder(); let buf = '';
+  while (R.port === port && port.readable) {
+    R.reader = port.readable.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await R.reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
+        if (buf.length > 2048) buf = '';
+      }
+    } catch (e) { /* device unplugged or cancelled */ } finally { R.reader.releaseLock(); R.reader = null; }
+  }
+  if (R.port === port) { notice('The radio was disconnected.'); disconnectRadio(); }
+}
+async function rawWrite(text) { if (R.writer) await R.writer.write(new TextEncoder().encode(text)); }
+function enqueue(body, urgent) {
+  const pin = $('pinIn').value.trim();
+  const line = frame((pin ? pin + ' ' : '') + body);
+  if (urgent) R.queue.unshift(line); else R.queue.push(line);
+  if (R.queue.length > 10) R.queue.splice(10);
+  pump();
+}
+async function pump() {
+  if (R.pumping) return; R.pumping = true;
+  try {
+    while (R.queue.length && R.writer) {
+      const gap = Math.max(0.2, Number($('gapIn').value) || 1) * 1000;
+      const wait = R.lastTx + gap - Date.now();
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      const line = R.queue.shift();
+      if ($('modeSel').value === 'rylr') {
+        const n = new TextEncoder().encode(line).length;
+        await rawWrite(`AT+SEND=${Number($('addrIn').value) || 0},${n},${line}\r\n`);
+      } else await rawWrite(line + '\n');
+      R.lastTx = Date.now();
+    }
+  } finally { R.pumping = false; }
+}
+function onLine(raw) {
+  raw = raw.trim(); if (!raw) return;
+  let data = raw;
+  if ($('modeSel').value === 'rylr') {
+    if (!raw.startsWith('+RCV=')) return;          // +OK / +ERR replies of the module itself
+    const p = raw.slice(5).split(',');
+    if (p.length < 5) return;
+    S.rssi = Number(p[p.length - 2]); data = p.slice(2, -2).join(',');
+  }
+  const body = unframe(data);
+  if (!body) return;                               // corrupted or someone else's packet
+  S.lastRx = Date.now();
+  const type = body[0], text = body.slice(2);
+  if (type === 'S') { S.status = parseStatus(body); S.statusAt = Date.now(); renderStatus(); }
+  else if (type === 'C') onCaption(text);
+  else if (type === 'R') addMsg('chat', 'bot', text);
+  else if (type === 'A') onAlert(text);
+  else if (type === 'K') onAck(text);
+  renderLink();
+}
+
+/* ------------------------------------------------------------ UI */
+function addMsg(box, cls, text, t) {
+  const log = $(box);
+  if (log.firstElementChild && log.firstElementChild.classList.contains('muted')) log.innerHTML = '';
+  const el = document.createElement('div'); el.className = 'msg ' + cls;
+  el.innerHTML = esc(text) + `<time>${fmtT(t || Date.now())}</time>`;
+  log.appendChild(el); while (log.children.length > 60) log.removeChild(log.firstChild);
+  log.scrollTop = log.scrollHeight; return el;
+}
+let pendingMsg = null, stopRetry = null;
+function sendCommand(text) {
+  text = (text || '').trim().replace(/\s+/g, ' ').slice(0, 170);
+  if (!text) return;
+  if (!R.port) { addMsg('chat', 'blocked', `"${text}" not sent: connect the radio first.`); return; }
+  if (/^(stop|halt|freeze|abort)\b/i.test(text)) return sendStop();
+  pendingMsg = addMsg('chat', 'me', text + ' · sending…');
+  pendingMsg.dataset.text = text;
+  enqueue('Q ' + text);
+  $('cmdText').value = '';
+}
+function sendStop() {
+  if (!R.port) { notice('Connect the radio first: STOP travels over LoRa.'); return; }
+  enqueue('X', true);
+  addMsg('chat', 'me', 'STOP · sending…');
+  clearTimeout(stopRetry);
+  stopRetry = setTimeout(() => enqueue('X', true), 2500);   // repeat once unless the robot acknowledged
+}
+function onAck(text) {
+  const [ok, ...rest] = text.split(' '); const what = rest.join(' ');
+  if (what === 'stop') { clearTimeout(stopRetry); addMsg('chat', 'bot', 'Stop received.'); return; }
+  if (what === 'describe') return;
+  if (pendingMsg) {
+    const t = pendingMsg.dataset.text;
+    if (ok === 'ok') pendingMsg.innerHTML = esc(t) + ` ✓<time>${fmtT(Date.now())}</time>`;
+    else { pendingMsg.className = 'msg blocked'; pendingMsg.innerHTML = `"${esc(t)}" refused by the robot: ${esc(what)}<time>${fmtT(Date.now())}</time>`; }
+    pendingMsg = null;
+  }
+}
+function onCaption(text) {
+  $('caption').innerHTML = esc(text) + `<time>${fmtT(Date.now())}</time>`;
+  const el = document.createElement('div'); el.className = 'msg'; el.innerHTML = esc(text) + `<time>${fmtT(Date.now())}</time>`;
+  $('captions').prepend(el); while ($('captions').children.length > 8) $('captions').removeChild($('captions').lastChild);
+}
+function onAlert(text) {
+  const lvl = { I: 'INFO', W: 'WARNING', C: 'CRITICAL' }[text[0]] || 'INFO';
+  const box = $('alerts');
+  if (box.firstElementChild && box.firstElementChild.classList.contains('muted')) box.innerHTML = '';
+  const el = document.createElement('div'); el.className = 'alert ' + lvl;
+  el.innerHTML = `<time>${fmtT(Date.now())}</time><b>${lvl}</b><br>${esc(text.slice(2))}`;
+  box.prepend(el); while (box.children.length > 40) box.removeChild(box.lastChild);
+}
+const pill = (cls, t) => `<span class="pill ${cls}">${esc(t)}</span>`;
+function renderStatus() {
+  const s = S.status; if (!s) return;
+  const lb = $('lockBadge');
+  lb.textContent = s.locked ? 'MOTORS LOCKED' : 'MOTION ENABLED'; lb.className = 'badge' + (s.locked ? '' : ' warn');
+  const sb = $('safetyBadge');
+  sb.textContent = 'SAFETY ' + (s.safety || '?'); sb.className = 'badge ' + (s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? '' : 'warn');
+  $('modeBadge').textContent = s.mode || 'MODE ?';
+  const p = s.pose;
+  $('kv').innerHTML = [
+    ['Pose', p ? `x ${p[0].toFixed(2)} m, y ${p[1].toFixed(2)} m, ${p[2].toFixed(0)}° <span class="muted">(odom)</span>` : '<span class="muted">unknown</span>'],
+    ['Speed', s.v !== undefined ? `${s.v.toFixed(2)} m/s` : '—'],
+    ['Motion gate', pill(s.gate === 'FORWARDING' ? 'warn' : s.gate === 'UNKNOWN' ? 'off' : 'bad', s.gate || '?')],
+    ['Motion', s.locked ? pill('bad', 'locked: motion commands refused') : pill('warn', 'unlocked')],
+    ['Safety', pill(s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? 'bad' : 'off', s.safety || '?')],
+    ['Mode', esc(s.mode || '?')],
+  ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+}
+function renderLink() {
+  if (!R.port) return;
+  const a = S.lastRx ? Math.round((Date.now() - S.lastRx) / 1000) : null;
+  $('conn').textContent = a === null ? 'radio connected · nothing heard from the robot yet'
+    : `robot heard ${a} s ago` + (S.rssi !== null && Number.isFinite(S.rssi) ? ` · RSSI ${S.rssi} dBm` : '');
+  $('statusAge').textContent = S.statusAt ? `status ${Math.round((Date.now() - S.statusAt) / 1000)} s old` : '';
+  $('linkInfo').textContent = a !== null && a > 45 ? 'robot silent: out of range or off?' : '';
+}
+setInterval(renderLink, 1000);
+
+/* ------------------------------------------------------------ wiring */
+$('connectBtn').addEventListener('click', connectRadio);
+$('pingBtn').addEventListener('click', () => enqueue('?'));
+$('stopBtn').addEventListener('click', sendStop);
+$('describeBtn').addEventListener('click', () => { enqueue('D'); $('describeBtn').textContent = 'Asked…'; setTimeout(() => { $('describeBtn').textContent = 'Describe now'; }, 3000); });
+$('cmdForm').addEventListener('submit', (e) => { e.preventDefault(); sendCommand($('cmdText').value); });
+document.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => sendCommand(b.dataset.cmd)));
+$('clearAlerts').addEventListener('click', () => { $('alerts').innerHTML = '<span class="muted">No alerts.</span>'; });
+for (const [id, key] of [['baudSel', 'baud'], ['modeSel', 'mode'], ['addrIn', 'addr'], ['pinIn', 'pin'], ['gapIn', 'gap'], ['mapUrlIn', 'mapUrl']]) {
+  const el = $(id); const v = LS(key, null); if (v !== null) el.value = v;
+  el.addEventListener('change', () => { setLS(key, el.value); if (key === 'mapUrl') $('mapLink').href = el.value; });
+}
+$('mapLink').href = $('mapUrlIn').value;
+if (!('serial' in navigator)) notice('To reach the robot, open this page in <b>Chrome or Edge</b> on a computer with the LoRa radio plugged in (Web Serial). Other browsers can only view it.');
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+window.addEventListener('load', () => sttSetup());   // stt.js loads after this file

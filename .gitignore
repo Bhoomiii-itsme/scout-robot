@@ -1,0 +1,28 @@
+# build outputs
+build/
+install/
+log/
+__pycache__/
+*.pyc
+# local backups kept on the robot, not in git
+*.pre_*
+*.bak
+*.bak[0-9]
+*.tried*
+*.before_*
+*.with_qos
+*.zip
+# never commit
+web_certs/
+*.key
+*.crt
+*.db
+logs/
+# large models stay off git (see vlm/README.md); the 41 MB offline voice model in docs/vosk/ is the exception
+*.pt
+*.safetensors
+*.bin
+*.gguf
+*.onnx
+robot_ws/src/scout_web/static/vosk/model.tar.gz
+robot_ws/src/scout_web/static/vosk/vosk.js
