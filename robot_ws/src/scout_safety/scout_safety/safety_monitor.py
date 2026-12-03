@@ -71,7 +71,7 @@ class SafetyMonitor(Node):
         d('odom_frame', 'odom')
         d('base_frame', 'base_link')
         d('floor_check', True)
-        d('camera_height', 0.1095)     # m, lens above floor (URDF: 0.0415 + 0.068)
+        d('camera_height', 0.2095)     # m, lens above floor (URDF: 0.0415 + 0.168)
         d('robot_half_width', 0.12)    # m, from the URDF footprint
         d('floor_z_min', 0.35)         # m, L515 is unreliable closer than ~0.3 m
         d('floor_z_max', 0.90)

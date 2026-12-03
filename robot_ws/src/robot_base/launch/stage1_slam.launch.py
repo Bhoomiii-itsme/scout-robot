@@ -195,6 +195,9 @@ def launch_setup(context):
                 'Mem/ImagePreDecimation': '2',
                 'Kp/MaxFeatures': '400',
                 'Grid/RangeMax': '4',
+                # Obstacles: anything from the floor up to 2 cm above the camera lens (0.2095 m) blocks
+                # Scout; things higher up (table tops) are passed under. Same band as the Nav2 costmaps.
+                'Grid/MaxObstacleHeight': '0.23',
                 'RGBD/LinearUpdate': '0.1',
                 'RGBD/AngularUpdate': '0.1',
                 'Grid/3D': 'true' if _true(context, 'grid_3d') else 'false',

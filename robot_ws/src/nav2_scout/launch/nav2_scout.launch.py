@@ -135,6 +135,26 @@ def _launch_setup(context, *args, **kwargs):
                 "output_frame": LaunchConfiguration("scan_frame").perform(context),
             }],
         ),
+        # Depth image -> 3-D point cloud for the costmaps' body box (floor to 2 cm above the camera).
+        Node(
+            condition=IfCondition(LaunchConfiguration("use_obstacle_cloud")),
+            package="rtabmap_util",
+            executable="point_cloud_xyz",
+            name="obstacle_cloud",
+            output="screen",
+            remappings=[
+                ("depth/image", LaunchConfiguration("depth_topic")),
+                ("depth/camera_info", LaunchConfiguration("depth_info_topic")),
+                ("cloud", "/camera/obstacle_cloud"),
+            ],
+            parameters=[{
+                "decimation": 4,
+                "voxel_size": 0.02,
+                "min_depth": 0.25,
+                "max_depth": 3.0,
+                "approx_sync": True,
+            }],
+        ),
     ]
     return actions
 
@@ -154,6 +174,8 @@ def generate_launch_description():
         DeclareLaunchArgument("depth_info_topic",
                               default_value="/camera/color/camera_info",
                               description="aligned depth uses the colour intrinsics"),
+        DeclareLaunchArgument("use_obstacle_cloud", default_value="true",
+                              description="depth point cloud for the costmaps (floor to 2 cm above the camera)"),
         DeclareLaunchArgument("scan_height", default_value="10",
                               description="rows of the depth image used for the scan"),
         DeclareLaunchArgument("scan_frame", default_value="camera_color_frame",

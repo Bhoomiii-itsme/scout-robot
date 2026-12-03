@@ -10,7 +10,7 @@
 
   base_link origin = midpoint of the four axles, at axle height (centre of rotation).
   Derived: wheelbase=12.4 cm, track (centre-to-centre)=20.5 cm,
-           overall width=24.0 cm, camera lens height above ground=10.95 cm.
+           overall width=24.0 cm, camera lens height above ground=20.95 cm.
   Masses are placeholders -> TODO: VERIFY.
 -->
 <robot name="scout_robot">
@@ -149,11 +149,15 @@
 
   <!-- RealSense L515: disc dia 6 cm, 2.4 cm thick, standing upright, glass face forward.
        camera_link sits at the lens centre on the front face (x forward, y left, z up).
-       Mount point is 1.5 cm from chassis front, lens 4.5 cm above camera bottom. -->
+       Raised mount (measured Dec 2026), lens centre relative to the chassis box:
+         14.5 cm above the chassis top, 8.2 cm behind the chassis front, 7.8 cm from the chassis's left edge.
+       Chassis box in base_link: front x=+0.122, top z=+0.023, left edge y=+0.080, so
+         x = 0.122 - 0.082 = 0.040, y = 0.080 - 0.078 = 0.002, z = 0.023 + 0.145 = 0.168
+       = 0.2095 m above the floor. -->
   <joint name="camera_joint" type="fixed">
     <parent link="base_link"/>
     <child link="camera_link"/>
-    <origin xyz="0.1190 0 0.0680" rpy="0 0 0"/>
+    <origin xyz="0.0400 0.0020 0.1680" rpy="0 0 0"/>
   </joint>
   <link name="camera_link">
     <visual>

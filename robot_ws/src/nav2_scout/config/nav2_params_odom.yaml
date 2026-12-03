@@ -8,7 +8,7 @@
 # Robot facts used (from scout_robot.urdf / the calibration log):
 #   footprint 0.25 x 0.24 m around base_link (chassis 24.7 cm, overall width 24.0 cm)
 #   effective track 0.32 m, firmware V_MAX 0.27 m/s, MIN_PWM stall ~0.09 m/s per wheel
-#   L515 lens 10.95 cm above the floor, ~70 deg horizontal FOV, blind inside ~0.3 m
+#   L515 lens 20.95 cm above the floor, ~70 deg horizontal FOV, blind inside ~0.3 m
 #   cmd_vel is consumed by base_controller (0.5 s watchdog), odometry = /odometry/filtered
 #
 # Tuning rules of thumb are in README_nav2.md. "TUNE" marks values to adjust on the floor.
@@ -159,7 +159,23 @@ local_costmap:
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
-        observation_sources: scan
+        observation_sources: scan cloud
+        # Body box: Scout must keep clear of anything from just above the floor (below the chassis,
+        # where the motors are: ground clearance ~2 cm) up to 2 cm above the camera lens (lens at
+        # 0.2095 m). The thin /scan band only sees obstacles at lens height, so the depth cloud adds the rest.
+        cloud:
+          topic: /camera/obstacle_cloud
+          data_type: "PointCloud2"
+          marking: true
+          clearing: true
+          min_obstacle_height: 0.015    # TUNE: floor noise; lower = smaller things count, more false marks
+          max_obstacle_height: 0.23     # camera lens 0.2095 m + 2 cm
+          obstacle_min_range: 0.0
+          obstacle_max_range: 3.0
+          raytrace_min_range: 0.0
+          raytrace_max_range: 3.5
+          observation_persistence: 5.0
+          expected_update_rate: 0.0
         scan:
           topic: /scan
           data_type: "LaserScan"
@@ -167,7 +183,7 @@ local_costmap:
           clearing: true
           inf_is_valid: false
           min_obstacle_height: 0.0
-          max_obstacle_height: 1.0
+          max_obstacle_height: 0.23
           obstacle_min_range: 0.0
           obstacle_max_range: 3.0
           raytrace_min_range: 0.0
@@ -204,7 +220,23 @@ global_costmap:
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
-        observation_sources: scan
+        observation_sources: scan cloud
+        # Body box: Scout must keep clear of anything from just above the floor (below the chassis,
+        # where the motors are: ground clearance ~2 cm) up to 2 cm above the camera lens (lens at
+        # 0.2095 m). The thin /scan band only sees obstacles at lens height, so the depth cloud adds the rest.
+        cloud:
+          topic: /camera/obstacle_cloud
+          data_type: "PointCloud2"
+          marking: true
+          clearing: true
+          min_obstacle_height: 0.015    # TUNE: floor noise; lower = smaller things count, more false marks
+          max_obstacle_height: 0.23     # camera lens 0.2095 m + 2 cm
+          obstacle_min_range: 0.0
+          obstacle_max_range: 3.0
+          raytrace_min_range: 0.0
+          raytrace_max_range: 3.5
+          observation_persistence: 15.0
+          expected_update_rate: 0.0
         scan:
           topic: /scan
           data_type: "LaserScan"
@@ -212,7 +244,7 @@ global_costmap:
           clearing: true
           inf_is_valid: false
           min_obstacle_height: 0.0
-          max_obstacle_height: 1.0
+          max_obstacle_height: 0.23
           obstacle_min_range: 0.0
           obstacle_max_range: 3.0
           raytrace_min_range: 0.0
