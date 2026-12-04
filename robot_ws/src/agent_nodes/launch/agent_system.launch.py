@@ -48,6 +48,8 @@ def generate_launch_description():
         # Frontier exploration: sends goals only while the operator approved exploring (/explore/approved).
         Node(package="agent_nodes", executable="frontier_explorer", name="frontier_explorer", output="screen",
              parameters=[{"goal_frame": map_frame, "base_frame": "base_link"}]),
+        # What the VLM saw and where (saved across reboots; /memory/clear empties it).
+        Node(package="agent_nodes", executable="object_memory", name="object_memory", output="screen"),
         Node(package="agent_nodes", executable="goal_mux", name="goal_mux", output="screen",
              condition=IfCondition(LaunchConfiguration("use_goal_mux")),
              parameters=[{"nav2_action": "/navigate_to_pose"}]),

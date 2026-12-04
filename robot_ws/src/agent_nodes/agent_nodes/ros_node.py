@@ -14,7 +14,7 @@ from typing import Optional
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import Empty, String
 from tf2_ros import Buffer, TransformListener
 
 from custom_msgs.msg import AgentDecision as AgentDecisionMsg
@@ -74,6 +74,8 @@ class DecisionNode(Node):
         )
         self.create_subscription(NavResultMsg, "/nav_result", self._on_nav_result, 10, callback_group=group)
         self.create_subscription(String, "/agent_mode", self._on_mode, 10, callback_group=group)
+        self.create_subscription(Empty, "/memory/clear", lambda _m: self.engine.clear_memory(), 10,
+                                 callback_group=group)
 
         self.get_logger().info(f"decision_node ready, mode={self.engine.mode.value}")
 

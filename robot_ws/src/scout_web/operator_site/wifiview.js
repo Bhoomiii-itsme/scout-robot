@@ -71,6 +71,8 @@ WV.render = function () {
     return `<span class="${cls}" title="${esc(t)}">${name} · ${txt}</span>`;
   }).join('');
   const sc = s.scene;
+  const mem = s.memory;
+  if (mem) $('wMemory').innerHTML = mem.length ? mem.map((o) => `<li title="${esc(o.caption || '')}"><b>${esc(o.label)}</b> at x ${Number(o.x).toFixed(1)}, y ${Number(o.y).toFixed(1)} m <span class="muted">(${esc(o.frame)}, seen ${o.count}×, ${new Date(o.last_seen * 1000).toLocaleTimeString()})</span></li>`).join('') : '<li class="muted">nothing remembered yet</li>';
   $('wObjects').innerHTML = sc && sc.objects ? sc.objects.map((o) => `<span class="obj" title="${esc(o.desc)}"><b>${esc(o.label)}</b>${o.dist ? ' ' + o.dist.toFixed(1) + ' m' : ''}</span>`).join('') : '';
 
   const mpose = p.map || (s.map ? null : p.odom);
@@ -80,12 +82,12 @@ WV.render = function () {
   }
   const m = s.map;
   if (m) {
-    $('wMapInfo').textContent = `${(m.w * m.res).toFixed(1)} × ${(m.h * m.res).toFixed(1)} m · free ${m.free_m2 ?? '?'} m² · walls ${m.occ_m2 ?? '?'} m²`;
+    $('wMapInfo').textContent = !m.w ? 'new map: waiting for the first scan' : `${(m.w * m.res).toFixed(1)} × ${(m.h * m.res).toFixed(1)} m · free ${m.free_m2 ?? '?'} m² · walls ${m.occ_m2 ?? '?'} m²`;
     if (m.session !== WV.mapSession) {     // a new map was started: forget the old picture, path and zoom
       if (WV.mapSession !== undefined) { WV.mapImg = null; WV.trail = []; WV.fitted = false; WV.mapVer = null; WV.lastMapFetch = 0; }
       WV.mapSession = m.session;
     }
-    const stale = m.version !== WV.mapVer || (WV.mode !== 'plain' && Date.now() - WV.lastMapFetch > 3000);
+    const stale = m.w > 0 && m.version !== WV.mapVer || (WV.mode !== 'plain' && Date.now() - WV.lastMapFetch > 3000);
     if (stale && !WV.mapLoading && Date.now() - WV.lastMapFetch > 2000) WV.loadMap(m.version);
   } else $('wMapInfo').textContent = 'waiting for the map';
   WV.draw();
@@ -130,7 +132,7 @@ WV.size = function () {
 WV.w2c = (wx, wy) => { const v = WV.view; return [wcv.width / 2 + (wx - v.x) * v.s, wcv.height / 2 - (wy - v.y) * v.s]; };
 WV.c2w = (cx, cy) => { const v = WV.view; return [v.x + (cx - wcv.width / 2) / v.s, v.y - (cy - wcv.height / 2) / v.s]; };
 WV.fit = function () {
-  const m = WV.st.map; if (!m) return;
+  const m = WV.st.map; if (!m || !m.w || !m.h) return;
   WV.size();
   if (wcv.width < 50) return;                               // card not laid out yet
   const W = m.w * m.res, H = m.h * m.res;
@@ -151,7 +153,7 @@ WV.draw = function () {
   const [x0, y1] = WV.c2w(0, 0), [x1, y0] = WV.c2w(wcv.width, wcv.height);
   for (let gx = Math.floor(x0); gx <= x1; gx++) { const [cx] = WV.w2c(gx, 0); wctx.beginPath(); wctx.moveTo(cx, 0); wctx.lineTo(cx, wcv.height); wctx.stroke(); }
   for (let gy = Math.floor(y0); gy <= y1; gy++) { const [, cy] = WV.w2c(0, gy); wctx.beginPath(); wctx.moveTo(0, cy); wctx.lineTo(wcv.width, cy); wctx.stroke(); }
-  if (m && WV.mapImg) {
+  if (m && m.w && WV.mapImg) {
     const [cx, cy] = WV.w2c(m.ox, m.oy + m.h * m.res);
     wctx.imageSmoothingEnabled = false;
     wctx.drawImage(WV.mapImg, cx, cy, m.w * m.res * WV.view.s, m.h * m.res * WV.view.s);

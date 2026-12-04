@@ -137,7 +137,7 @@ const WAKE = /^(hey |ok |okay )?(scout|scott|scoot|scouts|skout|scald)\b[ ,.!]*/
 async function listenStart() {
   const hint = $('listenHint');
   if (LISTEN.on || LISTEN.starting) return;
-  LISTEN.starting = true;
+  LISTEN.starting = true; listenUi('starting');
   try {
     if (!window.Vosk) await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'vosk/vosk.js'; s.onload = res; s.onerror = () => rej(new Error('vosk/vosk.js did not load')); document.head.appendChild(s); });
     if (!STT.voskModel) { hint.textContent = 'Loading the offline voice model (first time: ~40 MB)…'; STT.voskModel = await Vosk.createModel('vosk/model.tar.gz'); }
@@ -156,7 +156,7 @@ async function listenStart() {
     const track = stream.getAudioTracks()[0];
     LISTEN.audio = { stream, ac, node, rec }; LISTEN.on = true;
     track.onended = () => { listenStop(); hint.textContent = 'The microphone was disconnected.'; };
-    $('listenBtn').setAttribute('aria-pressed', 'true'); $('listenBtn').textContent = '🎤 Listening… (click to stop)';
+    listenUi('on');
     hint.textContent = `Listening with "${track.label || 'microphone'}". Say "Scout, …" for a command; "stop" always works.`;
     localStorage.setItem('scoutOp.listen', '1');
   } catch (e) {
@@ -166,10 +166,18 @@ async function listenStart() {
     hint.textContent = why; listenStop(true);
   } finally { LISTEN.starting = false; }
 }
+function listenUi(state) {          // 'on' | 'off' | 'starting'
+  const st = $('listenState'), on = $('listenBtn'), off = $('listenOffBtn');
+  if (st) { st.textContent = 'Always-on listening: ' + { on: 'ON', off: 'OFF', starting: 'starting…' }[state];
+    st.className = 'pill ' + (state === 'on' ? 'ok' : state === 'starting' ? 'warn' : 'off'); }
+  on.setAttribute('aria-pressed', String(state === 'on'));
+  if (off) { on.hidden = state !== 'off'; off.hidden = state === 'off'; on.textContent = '🎤 Turn ON always-on listening'; }
+  else on.textContent = state === 'on' ? '🎤 Listening… (click to stop)' : '🎤 Start always-on listening';
+}
 function listenStop(keepPref) {
   const a = LISTEN.audio; LISTEN.audio = null; LISTEN.on = false;
   if (a) { try { a.node.disconnect(); a.stream.getTracks().forEach((t) => t.stop()); a.ac.close(); a.rec.remove(); } catch (e) { /* ignore */ } }
-  $('listenBtn').setAttribute('aria-pressed', 'false'); $('listenBtn').textContent = '🎤 Start always-on listening';
+  listenUi('off');
   $('micLevel').style.width = '0';
   if (!keepPref) localStorage.removeItem('scoutOp.listen');
 }
@@ -188,6 +196,7 @@ function onHeard(t) {
 }
 if ($('listenBtn')) {
   $('listenBtn').addEventListener('click', () => { if (LISTEN.starting) return; if (LISTEN.on) listenStop(); else listenStart(); });
+  if ($('listenOffBtn')) $('listenOffBtn').addEventListener('click', () => { listenStop(); $('listenHint').textContent = 'Always-on listening is off.'; });
   if (localStorage.getItem('scoutOp.listen')) {      // browsers need one click on the page before the mic can start
     $('listenHint').textContent = 'Always-on listening was on: click anywhere on the page to start it again.';
     document.addEventListener('pointerdown', function once(e) {

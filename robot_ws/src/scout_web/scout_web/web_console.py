@@ -315,6 +315,8 @@ class WebConsole(Node):
         self.create_subscription(String, '/agent_mode', lambda m: self._str('mode', m, '/agent_mode'), 10)
         self.create_subscription(Bool, '/base_controller/motors_enabled', self.on_motors, 10)
         self.create_subscription(Bool, '/safety/stop', self.on_safety_stop, 10)
+        self.create_subscription(Empty, '/map_reset', self.on_map_reset, 10)
+        self.create_subscription(String, '/memory/objects', self.on_memory, LATCHED)   # object_memory's list   # radio_link: operator reset the map
         if AlertMsg is not None:
             self.create_subscription(AlertMsg, '/alerts', self.on_alert, 10)
             self.create_subscription(NavResultMsg, '/nav_result', self.on_nav_result, 10)
@@ -341,6 +343,7 @@ class WebConsole(Node):
         self.map_session = int(time.time())
         self.map_known_m2 = 0.0
         self.map_lock = threading.Lock()
+        self.reset_stamp_ns = 0            # map/cloud messages stamped before the last map reset are old: ignored
         self.cmd_times: deque = deque(maxlen=10)
         self.last_describe = 0.0
 
@@ -407,7 +410,40 @@ class WebConsole(Node):
                            round(math.atan2(math.sin(yaw + myaw), math.cos(yaw + myaw)), 3)]
         self.hub.set('pose', pose, self.g('odom_topic'))
 
+    @staticmethod
+    def _stamp_ns(msg) -> int:
+        return msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+
+    def on_memory(self, msg) -> None:
+        try:
+            objs = json.loads(msg.data)
+        except ValueError:
+            return
+        objs = sorted(objs, key=lambda o: -o.get('last_seen', 0))[:60]
+        self.hub.set('memory', [{k: o.get(k) for k in ('label', 'x', 'y', 'frame', 'count', 'last_seen', 'caption')}
+                                for o in objs], '/memory/objects')
+
+    def on_map_reset(self, _msg) -> None:
+        """The map was reset: drop the old map, cloud and pictures at once (RTAB-Map may not publish an empty
+        map until it adds a node, and a latched old /map or /cloud_map would otherwise come back)."""
+        self.reset_stamp_ns = self.get_clock().now().nanoseconds
+        with self.map_lock:
+            self.last_map_msg = None
+            self.map_version += 1
+            self.map_session += 1
+            self.map_known_m2 = 0.0
+        with self.cloud_lock:
+            self.last_cloud = None
+        self.hub.map_png, self.hub.map_png_version = None, -1
+        self.hub.cloud_png.clear()
+        self.hub.set('map', {'version': self.map_version, 'session': self.map_session, 'w': 0, 'h': 0,
+                             'free_m2': 0.0, 'occ_m2': 0.0, 'res': 0.05, 'ox': 0.0, 'oy': 0.0, 'oyaw': 0.0,
+                             'frame': self.g('map_frame')}, self.g('map_topic'))
+        self.get_logger().info('map reset: old map and cloud dropped')
+
     def on_map(self, msg) -> None:
+        if self._stamp_ns(msg) and self._stamp_ns(msg) < self.reset_stamp_ns:
+            return
         with self.map_lock:
             self.last_map_msg = msg
             self.map_version += 1
@@ -473,6 +509,8 @@ class WebConsole(Node):
 
     def on_cloud(self, msg) -> None:
         with self.cloud_lock:
+            if self._stamp_ns(msg) and self._stamp_ns(msg) < self.reset_stamp_ns:
+                return
             self.last_cloud = msg                   # decoded only when a page asks for a picture
         self.hub.touch(self.g('cloud_topic'))
 

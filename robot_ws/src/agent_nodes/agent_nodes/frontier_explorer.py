@@ -31,7 +31,7 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -93,6 +93,8 @@ class FrontierExplorer(Node):
         p("goal_timeout_s", 90.0)
         p("blacklist_radius_m", 0.5)
         p("period_s", 2.0)
+        p("finish_after_s", 40.0)          # "finished" only after no frontier for this long ...
+        p("min_known_cells", 300)          # ... in a map with at least this many known cells (fresh map: wait)
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
         self.approved = False
@@ -104,6 +106,8 @@ class FrontierExplorer(Node):
         self.goal_t = 0.0
         self.busy = False
         self.finished_told = False
+        self.empty_told = False
+        self.nogoal_since = None
         self.lock = threading.Lock()
         self.tf = Buffer()
         TransformListener(self.tf, self)
@@ -117,6 +121,7 @@ class FrontierExplorer(Node):
         self.map_cli = self.create_client(GetMap, "/rtabmap/get_map")
         self.map_call = None
         self.create_subscription(Bool, "/explore/approved", self.on_approved, LATCHED)
+        self.create_subscription(Empty, "/map_reset", self.on_map_reset, 10)
         self.create_timer(float(g("period_s")), self.tick)
         self.set_state("idle: waiting for the operator")
         self.get_logger().info("frontier_explorer ready (runs only while /explore/approved is True)")
@@ -126,6 +131,16 @@ class FrontierExplorer(Node):
 
     def on_map(self, msg: OccupancyGrid) -> None:
         self.map, self.map_t = msg, time.monotonic()
+
+    def on_map_reset(self, _msg) -> None:
+        self.get_logger().info("map reset: forgetting the old map, explored edges and failed goals")
+        self.cancel()
+        self.map, self.map_t = None, 0.0
+        self.blacklist.clear()
+        self.finished_told = self.empty_told = False
+        self.nogoal_since = None
+        if self.approved:
+            self.set_state("exploring (new map)")
 
     def refresh_map(self) -> None:
         if time.monotonic() - self.map_t < 10.0 or self.map_call is not None or not self.map_cli.service_is_ready():
@@ -149,7 +164,8 @@ class FrontierExplorer(Node):
             self.cancel()
             self.set_state("paused by the operator")
         elif self.approved and not was:
-            self.finished_told = False
+            self.finished_told = self.empty_told = False
+            self.nogoal_since = None
             self.blacklist.clear()
             self.get_logger().info("exploring approved")
             self.set_state("exploring")
@@ -231,12 +247,25 @@ class FrontierExplorer(Node):
             return
         goal = self.pick_goal()
         if goal is None:
-            if self.map is not None and self.robot_xy(self.map.header.frame_id or "map") is not None \
-                    and not self.finished_told:
+            if self.map is None or self.robot_xy(self.map.header.frame_id or "map") is None:
+                return
+            now = time.monotonic()
+            if self.nogoal_since is None:
+                self.nogoal_since = now
+            known = int(np.count_nonzero(np.asarray(self.map.data, dtype=np.int8) >= 0))
+            if known < int(self.g("min_known_cells")):
+                self.set_state("waiting for the map to grow")
+                if now - self.nogoal_since >= float(self.g("finish_after_s")) and not self.empty_told:
+                    self.empty_told = True
+                    self.reply.publish(String(data="I can't find anything to explore yet: the map is still almost "
+                                                   "empty. Is Scout on the floor with the camera seeing the floor?"))
+                return
+            if now - self.nogoal_since >= float(self.g("finish_after_s")) and not self.finished_told:
                 self.finished_told = True
                 self.reply.publish(String(data="Exploration finished: no unexplored edges left that I can reach."))
                 self.set_state("finished")
             return
+        self.nogoal_since = None
         gxy = self.to_goal_frame(*goal)
         if gxy is None:
             self.get_logger().warn("no transform to the goal frame yet", throttle_duration_sec=10.0)

@@ -71,13 +71,15 @@
 
   <section class="card talk">
     <div class="cardhead"><h2>Talk to Scout</h2><span class="muted" id="sttEngine"></span></div>
-    <button class="ptt" id="ptt" aria-label="Hold to talk">
+    <button class="ptt" id="ptt" aria-label="Hold to talk" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-2.1A7 7 0 0 0 19 12z"/></svg>
       <span id="pttLabel">Hold to talk</span>
     </button>
-    <div class="hint" id="pttHint">Hold the button (or the space bar), speak, release.</div>
+    <div class="hint" id="pttHint" hidden>Hold the button (or the space bar), speak, release.</div>
     <div class="listenrow">
-      <button class="primary" id="listenBtn" aria-pressed="false">🎤 Start always-on listening</button>
+      <span class="pill off" id="listenState">Always-on listening: OFF</span>
+      <button class="primary" id="listenBtn" aria-pressed="false">🎤 Turn ON always-on listening</button>
+      <button class="ghost" id="listenOffBtn" hidden>⏹ Turn OFF always-on listening</button>
       <span class="meter" title="Microphone level"><i id="micLevel"></i></span>
     </div>
     <div class="hint" id="listenHint">Always-on: start every command with "Scout", e.g. "Scout, what do you see?". "Stop" always works on its own; "yes" / "no" work on their own while Scout is asking.</div>
@@ -141,6 +143,9 @@
         <dl class="kv" id="wKv"></dl>
         <div class="fresh" id="wFresh"></div>
         <div class="objects" id="wObjects"></div>
+        <div class="cardhead"><h3>Memory: objects Scout has seen</h3>
+          <button class="ghost danger" id="clearMemBtn" title="Forget every remembered object (asks first)">Clear memory</button></div>
+        <ul class="memlist" id="wMemory"><li class="muted">nothing remembered yet</li></ul>
       </div>
     </div>
   </section>
@@ -150,6 +155,14 @@
       <h2>Reset the map?</h2>
       <p>Scout forgets the current map and starts a new, empty one. A copy of the old map file is kept on the robot.</p>
       <menu><button value="cancel" class="ghost" id="resetNo">Cancel</button> <button value="ok" class="primary danger" id="resetYes">Reset map</button></menu>
+    </form>
+  </dialog>
+
+  <dialog id="memDlg">
+    <form method="dialog">
+      <h2>Clear Scout's memory?</h2>
+      <p>Scout forgets every object it has seen and where it was. The map is not changed.</p>
+      <menu><button value="cancel" class="ghost" id="memNo">Cancel</button> <button value="ok" class="primary danger" id="memYes">Clear memory</button></menu>
     </form>
   </dialog>
 

@@ -243,3 +243,5 @@ a.ghost { text-decoration: none; display: inline-block; }
 .listenrow .primary[aria-pressed="true"] { background: var(--brick); }
 .meter { flex: 1; min-width: 80px; height: 8px; border-radius: 4px; background: var(--khaki); overflow: hidden; }
 .meter i { display: block; height: 100%; width: 0; background: var(--olive); transition: width .1s; }
+.memlist { list-style: none; padding: 0; margin: 6px 0 0; max-height: 220px; overflow: auto; font-size: .9rem; }
+.memlist li { padding: 3px 0; border-bottom: 1px solid var(--khaki); }

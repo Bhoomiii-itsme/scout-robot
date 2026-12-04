@@ -26,6 +26,7 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
     ?          send a status line now
     E <Y|N|?>  answer the explore question (Y = start exploring, N = not yet, ? = ask me again)
     M <H|A>    mode: H = human monitoring (always allowed), A = autonomous (a motion command: refused while locked)
+    W CLEAR    clear the object memory (/memory/clear: object_memory, query_node, decision_node)
     Z RESET    start a new, empty map (/rtabmap/reset); the old database file is copied first (rtabmap.db.pre_reset_*)
     L <ON|OFF> MASTER LOCK. ON = motors locked whatever the operator answers; OFF = yes/continue release them.
                The site sends it only for text TYPED in the command box ("master lock on" / "master lock off"),
@@ -131,6 +132,8 @@ class RadioLink(Node):
         self.query_pub = self.create_publisher(String, '/user_query', 10)
         self.trigger_pub = self.create_publisher(Empty, '/vlm/trigger', 10)
         self.reset_cli = self.create_client(EmptySrv, '/rtabmap/reset')
+        self.map_reset_pub = self.create_publisher(Empty, '/map_reset', 10)
+        self.memory_clear_pub = self.create_publisher(Empty, '/memory/clear', 10)
         self.last_reset = 0.0
         self.released = False
         self.op_seen = 0.0
@@ -177,6 +180,19 @@ class RadioLink(Node):
     def _locked(self):
         """The real motor lock (status L): gate not forwarding or base motors not enabled."""
         return not (self.gate == 'FORWARDING' and self.motors is True and time.monotonic() - self.motors_t <= 3.0)
+
+    def _why_locked(self) -> str:
+        if self.safety.startswith('STOP'):
+            why = self.safety.split(':', 1)[1].strip() if ':' in self.safety else self.safety
+            return ('safety stop (' + why + '). If Scout is on a stand or a table the camera sees no floor: '
+                    'put it on the floor')
+        if self.gate.startswith('STOPPED'):
+            return 'the motion gate is stopped (' + self.gate + ')'
+        if not self.release_ok():
+            return 'the motors are not released (say "continue")'
+        if self.motors is not True or self.gate == 'LOCKED':
+            return 'the motors are not armed on the robot (ARM_MOTORS in /etc/default/scout-robot)'
+        return 'unknown'
 
     # ---------------------------------------------------------- operator release
     def _load_master(self) -> bool:
@@ -307,8 +323,7 @@ class RadioLink(Node):
             self.send_text('R', 'Exploring approved, but the MASTER LOCK is on, so the motors stay locked. '
                                 'Type "master lock off" to allow driving.')
         elif self._locked():
-            self.send_text('R', 'Exploring approved, but the motors are still locked on the robot (not armed), '
-                                'so Scout stays still.')
+            self.send_text('R', 'Exploring approved, but Scout cannot drive yet: ' + self._why_locked() + '.')
         else:
             self.send_text('R', 'Motors released: Scout may move. Press STOP or say "stop" to lock them.')
         self.send_status()
@@ -384,10 +399,23 @@ class RadioLink(Node):
             m = arg.strip().upper()[:1]
             if m not in ('H', 'A'):
                 return
-            self.on_packet_text('switch to human monitoring mode' if m == 'H' else 'switch to autonomous mode')
+            if m == 'H':
+                self.on_packet_text('switch to human monitoring mode')
+            elif self.master:
+                self.send('K no the master lock is on: type "master lock off" first')
+            else:
+                # a mode switch is not itself motion: the wheels still turn only while released (yes/continue)
+                self.query_pub.publish(String(data='switch to autonomous mode'))
+                self.get_logger().info('radio: mode -> autonomous (master lock off)')
+                self.send('K ok mode')
         elif cmd == 'Z':
             if arg.strip().upper() == 'RESET':
                 self.reset_map()
+        elif cmd == 'W':
+            if arg.strip().upper() == 'CLEAR':
+                self.memory_clear_pub.publish(Empty())
+                self.get_logger().warn('operator cleared the object memory')
+                self.send('K ok memory cleared')
         elif cmd == 'L':
             a = arg.strip().upper()
             if a in ('ON', 'OFF'):
@@ -422,6 +450,7 @@ class RadioLink(Node):
                 return
         self.get_logger().warn(f'operator reset the map (old database copied to {backup or "nothing: no file"})')
         self.reset_cli.call_async(EmptySrv.Request())
+        self.map_reset_pub.publish(Empty())         # web_console + frontier_explorer drop the old map now
         self.send('K ok map reset')
         self.send_text('R', 'Map reset: Scout starts a new, empty map.' + (' The old map file was kept on the robot.' if backup else ''))
 

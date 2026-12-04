@@ -32,7 +32,7 @@ import rclpy
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 from tf2_ros import Buffer, TransformListener
 
 from custom_msgs.msg import AgentDecision as AgentDecisionMsg
@@ -147,6 +147,7 @@ class QueryNode(Node):
         self._trigger_pub = self.create_publisher(Bool, "/trigger_detection", 10)
         self._response_pub = self.create_publisher(String, "/user_response", 10)
         self.create_subscription(String, "/user_query", self._on_query, 10)
+        self.create_subscription(Empty, "/memory/clear", lambda _m: self._clear_memory(), 10)
         self.create_subscription(SemanticSceneMsg, "/semantic_descriptions", self._on_scene, 10)
         self.create_subscription(AgentDecisionMsg, "/agent_decisions", self._on_decision, 10)
         if republish_s > 0.0:
@@ -197,6 +198,11 @@ class QueryNode(Node):
             seen = ", ".join(f"{n} {l}" for l, n in labels.most_common()) or "nothing"
             extra = f" {scene.scene_summary}" if scene.scene_summary else ""
             self._reply(f"I see: {seen}.{extra}")
+
+    def _clear_memory(self) -> None:
+        self._memory = ObjectMemory()
+        self._recent_alerts.clear()
+        self.get_logger().warn("object memory and alerts cleared by the operator")
 
     def _on_decision(self, msg) -> None:
         if str(msg.decision_type).upper() != "ALERT":

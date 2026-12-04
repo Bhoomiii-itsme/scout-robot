@@ -172,7 +172,7 @@ function sendCommand(text, typed) {      // typed = true only for the command bo
   }
   if (/^(stop|halt|freeze|abort)\b/i.test(text)) return sendStop();
   const yn = yesNo(text);
-  if (yn && !$('askCard').hidden) { $('cmdText').value = ''; return answerExplore(yn === 'yes'); }   // spoken/typed answer to the question
+  if (yn && (!$('askCard').hidden || text.split(' ').length <= 3)) { $('cmdText').value = ''; return answerExplore(yn === 'yes'); }   // answer to the explore question (a bare "yes" also after the card closed)
   if (/^(please )?(start|begin) (exploring|exploration|to explore)\b|^explore( the area)?( now)?$|^(continue|resume|go on|carry on|keep going)\b/i.test(text)) { $('cmdText').value = ''; return answerExplore(true); }
   pendingMsg = addMsg('chat', 'me', text + ' · sending…');
   pendingMsg.dataset.text = text;
@@ -387,6 +387,12 @@ $('askVoice').addEventListener('click', askVoice);
 $('exploreBtn').addEventListener('click', () => answerExplore(true));
 $('modeHuman').addEventListener('click', () => sendAction('M H', 'Switch to human monitoring mode'));
 $('modeAuto').addEventListener('click', () => sendAction('M A', 'Switch to autonomous mode'));
+$('clearMemBtn').addEventListener('click', () => {
+  if (!R.port) { notice('Connect the radio first: Clear memory is sent over the ESP-NOW link.'); return; }
+  $('memDlg').returnValue = ''; $('memDlg').showModal();
+});
+$('memYes').addEventListener('click', (e) => { e.preventDefault(); $('memDlg').close(); sendAction('W CLEAR', 'Clear memory'); });
+$('memNo').addEventListener('click', (e) => { e.preventDefault(); $('memDlg').close(); });
 $('resetMapBtn').addEventListener('click', () => {
   if (!R.port) { notice('Connect the radio first: Reset map is sent over the ESP-NOW link.'); return; }
   $('resetDlg').returnValue = ''; $('resetDlg').showModal();

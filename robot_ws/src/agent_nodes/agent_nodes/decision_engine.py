@@ -390,6 +390,16 @@ class DecisionEngine:
 
     # ------------------------------------------------------------------ API
 
+    def clear_memory(self) -> None:
+        """Forget every object, visit, hazard and event (operator pressed "Clear memory")."""
+        with self._lock:
+            for s in (self.visited_object_ids, self.failed_object_ids, self._seen_object_ids):
+                s.clear()
+            for d in (self.object_position_map, self._last_description, self._class_of, self._estimate_distance,
+                      self._attempts, self._hazard_log, self._last_alert_at):
+                d.clear()
+            self.event_history_buffer.clear()
+
     def set_mode(self, mode: str | AgentMode) -> AgentMode:
         """Raises ValueError for an unknown mode string; callers must catch."""
         new_mode = self._normalize_mode(mode)

@@ -3,9 +3,11 @@
 
 Event-triggered, not back to back:
   * YOLOv8s checks the newest frame every --detect_period seconds (~50 ms on the GPU).
-  * A caption runs when YOLO sees an object class (conf >= --trigger_conf) that was not
-    seen in the last --forget seconds, when something asks on /vlm/trigger, or when
-    --interval seconds pass with no caption (slow fallback). Never closer than --min_gap.
+  * A caption runs when YOLO sees an object class (conf >= --trigger_conf; seen once is enough,
+    --confirm N asks for N checks in a row) that was not seen in the last
+    --forget seconds, or when something asks on /vlm/trigger. A standing robot looking at the
+    same things therefore stays quiet. --interval > 0 adds a slow timer caption (default off).
+    Never closer than --min_gap.
   * The models load BEFORE any subscription, so the node can (and should) start before
     Stage 1 / Nav2 and reserve its GPU memory first.
 
@@ -135,6 +137,7 @@ class KdVlmNode(Node):
                                  self.on_depth, qos_profile_sensor_data)
         self.create_subscription(Empty, "/vlm/trigger", lambda _m: self.asked.set(), 10)
         self.seen = {}           # class name -> last time seen (monotonic)
+        self.streak = {}         # class name -> detections in a row
         self.worker = threading.Thread(target=self.loop, daemon=True)
         self.worker.start()
 
@@ -165,15 +168,22 @@ class KdVlmNode(Node):
                     for c, cf in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist()):
                         if cf >= a.trigger_conf:
                             names.append(r.names[int(c)])
-                new = sorted({n for n in names if now - self.seen.get(n, -1e9) > a.forget})
-                for n in names:
+                present = set(names)
+                for n in list(self.streak):
+                    if n not in present:
+                        del self.streak[n]
+                for n in present:
+                    self.streak[n] = self.streak.get(n, 0) + 1
+                confirmed = {n for n in present if self.streak[n] >= a.confirm}
+                new = sorted({n for n in confirmed if now - self.seen.get(n, -1e9) > a.forget})
+                for n in confirmed:
                     self.seen[n] = now
                 why = None
                 if self.asked.is_set():
                     why = "request"
                 elif new:
                     why = "new:" + ",".join(new)
-                elif now - last_cap >= a.interval:
+                elif a.interval > 0 and now - last_cap >= a.interval:
                     why = "timer"
                 if why is None or now - last_cap < a.min_gap:
                     continue
@@ -207,11 +217,12 @@ class KdVlmNode(Node):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--interval", type=float, default=30.0, help="fallback caption every N s (default 30)")
+    ap.add_argument("--interval", type=float, default=0.0, help="timer caption every N s (default 0 = off)")
+    ap.add_argument("--confirm", type=int, default=1, help="checks in a row before a class counts (default 1 = seen once is enough)")
     ap.add_argument("--detect_period", type=float, default=1.0, help="YOLO check every N s (default 1)")
     ap.add_argument("--min_gap", type=float, default=3.0, help="never caption closer than N s (default 3)")
-    ap.add_argument("--forget", type=float, default=30.0,
-                    help="a class counts as new if unseen for N s (default 30)")
+    ap.add_argument("--forget", type=float, default=120.0,
+                    help="a class counts as new if unseen for N s (default 120)")
     ap.add_argument("--trigger_conf", type=float, default=0.5, help="YOLO confidence to trigger (default 0.5)")
     ap.add_argument("--model", choices=sorted(VLM_WEIGHTS), default="kd",
                     help="kd = distilled SmolVLM-256M (default), smol500 = SmolVLM-500M teacher")
