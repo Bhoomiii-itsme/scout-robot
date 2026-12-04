@@ -32,14 +32,21 @@ Arguments
   vo_decimation:=2       rgbd_odometry Odom/ImageDecimation: features on a half-size image. With the full
                          stack + VLM, VO went 3.2 -> 7.5-8 Hz, inliers ~237 (3 Dec 2026). 1 = full size.
   vo_features:=600       rgbd_odometry Vis/MaxFeatures
+  gyro_bias:=true        gyro_bias node learns the L515 gyro offset while the robot stands still; the EKF reads
+                         /camera/imu_unbiased (heading drift at rest 2.1 deg/min -> ~0, 4 Dec 2026)
+  odom_lin_var:=0.01  odom_ang_var:=0.005   rtabmap odom_tf_*_variance: how far odometry may be off between map
+                         nodes; realistic values let rtabmap accept loop closures that correct drift
   odom_mode:=ekf         ekf = wheels + VO + gyro fused by the EKF (robot driving).
                          handheld = robot/camera CARRIED by hand for mapping: wheels do not turn, so the
                          EKF would see "not moving" and smear the map. VO alone owns odom->base_footprint
                          (published on /odometry/filtered), auto-resets after it gets lost, no EKF.
-  grid_3d:=true          rtabmap Grid/3D: keep 3-D coloured points in the map cloud (/cloud_map has real
+  grid_3d:=false         (default changed 4 Dec 2026: 2-D grid + ray tracing maps far cleaner, see rtabmap params)
+                         rtabmap Grid/3D: keep 3-D coloured points in the map cloud (/cloud_map has real
                          heights + camera colours, used by the web map's colour views). /map is unchanged.
-  grid_raytracing:=false rtabmap Grid/RayTracing: mark the floor between the camera and obstacles as free.
+  grid_raytracing:=true  rtabmap Grid/RayTracing: mark the floor between the camera and obstacles as free.
                          Works only with grid_3d:=false: 3-D ray tracing needs OctoMap, not in this build.
+  grid_ground:=0.03      Grid/MaxGroundHeight: points below this are floor (no normals segmentation)
+  grid_range:=3.0        Grid/RangeMax (was 4): L515 floor points past 3 m are too noisy
 """
 
 import datetime
@@ -59,7 +66,7 @@ DEPTH_TOPIC = '/camera/aligned_depth_to_color/image_raw'
 INFO_TOPIC = '/camera/color/camera_info'
 
 STAGE1_NODES = {'/base_controller', '/robot_state_publisher', '/camera/camera',
-                '/rgbd_odometry', '/ekf_filter_node', '/rtabmap'}
+                '/rgbd_odometry', '/ekf_filter_node', '/rtabmap', '/gyro_bias'}
 
 # start delays (s) -- roughly the script's timeline once the camera is up
 T_CAMERA, T_VO, T_EKF, T_RTABMAP = 2.0, 14.0, 20.0, 26.0
@@ -172,11 +179,17 @@ def launch_setup(context):
                         ('rgb/camera_info', INFO_TOPIC),
                         ('odom', '/odometry/filtered' if handheld else '/vo')])]))
 
+    if use_ekf and not handheld and _true(context, 'gyro_bias'):
+        # 4b. gyro bias remover: /camera/imu -> /camera/imu_unbiased (the EKF's yaw-rate input)
+        acts.append(TimerAction(period=T_CAMERA, actions=[Node(
+            package='robot_base', executable='gyro_bias', name='gyro_bias', output='screen')]))
+
     if use_ekf and not handheld:
         # 5. EKF -- script: ekf_node --params-file ekf.yaml -r odometry/filtered:=/odometry/filtered
         acts.append(TimerAction(period=T_EKF, actions=[Node(
             package='robot_localization', executable='ekf_node', name='ekf_filter_node', output='screen',
-            parameters=[os.path.join(cfg, 'ekf.yaml')],
+            parameters=[os.path.join(cfg, 'ekf.yaml'),
+                        *([] if _true(context, 'gyro_bias') else [{'imu0': '/camera/imu'}])],
             remappings=[('odometry/filtered', '/odometry/filtered')])]))
 
     if use_rtabmap:
@@ -187,6 +200,11 @@ def launch_setup(context):
             parameters=[{
                 'frame_id': 'base_footprint',
                 'odom_frame_id': 'odom',
+                # How much rtabmap trusts odometry between two map nodes. The default (0.001 = 3 cm / 1.8 deg)
+                # is far tighter than Scout's EKF really is, so rtabmap threw away correct loop closures
+                # ("wrong loop closure ... graph error ratio 3.3-9.8", 4 Dec 2026) and the drift stayed in the map.
+                'odom_tf_linear_variance': float(_arg(context, 'odom_lin_var')),
+                'odom_tf_angular_variance': float(_arg(context, 'odom_ang_var')),
                 'subscribe_depth': True,
                 'approx_sync': True,
                 'sync_queue_size': 10,
@@ -194,14 +212,24 @@ def launch_setup(context):
                 'Optimizer/Slam2D': 'true',
                 'Mem/ImagePreDecimation': '2',
                 'Kp/MaxFeatures': '400',
-                'Grid/RangeMax': '4',
+                # Grid: ground/obstacle split by HEIGHT (camera is level: 0.2 deg pitch from the accelerometer,
+                # lens 0.2095 m up) instead of point normals. Floor = below 3 cm; obstacle = 3-23 cm.
+                # Replay of the 3 Dec drive (with link refining): normals -> heights + ray tracing gave
+                # obstacle cells 4010 -> 1869, free cells 1503 -> 3265, rtabmap time/node 1734 -> 819 ms.
+                'Grid/NormalsSegmentation': 'false',
+                'Grid/MaxGroundHeight': _arg(context, 'grid_ground'),
+                'Grid/RangeMax': _arg(context, 'grid_range'),
                 # Obstacles: anything from the floor up to 2 cm above the camera lens (0.2095 m) blocks
                 # Scout; things higher up (table tops) are passed under. Same band as the Nav2 costmaps.
                 'Grid/MaxObstacleHeight': '0.23',
                 'RGBD/LinearUpdate': '0.1',
                 'RGBD/AngularUpdate': '0.1',
+                # Re-measure each new node against the previous one with the camera (visual registration) and
+                # use that instead of raw odometry when it succeeds. Replay of the 3 Dec drive: loop closures
+                # accepted 22 -> 41, rejected 18 -> 0, ~22% fewer false obstacle cells, same time per node.
+                'RGBD/NeighborLinkRefining': 'true' if _true(context, 'link_refining') else 'false',
                 'Grid/3D': 'true' if _true(context, 'grid_3d') else 'false',
-                'Grid/RayTracing': 'true' if _true(context, 'grid_raytracing') else 'false',
+                'Grid/RayTracing': 'true' if _true(context, 'grid_raytracing') and not _true(context, 'grid_3d') else 'false',
                 **rtabmap_gpu,
             }],
             remappings=[('rgb/image', RGB_TOPIC), ('depth/image', DEPTH_TOPIC),
@@ -230,8 +258,16 @@ def generate_launch_description():
         DeclareLaunchArgument('rtabmap_gpu', default_value='false'),
         DeclareLaunchArgument('vo_decimation', default_value='2'),
         DeclareLaunchArgument('vo_features', default_value='600'),
-        DeclareLaunchArgument('grid_3d', default_value='true'),
-        DeclareLaunchArgument('grid_raytracing', default_value='false'),
+        DeclareLaunchArgument('grid_3d', default_value='false',
+                              description='true = 3-D local grids (web Height view); false = 2-D + ray tracing (cleaner map)'),
+        DeclareLaunchArgument('grid_raytracing', default_value='true'),
+        DeclareLaunchArgument('grid_ground', default_value='0.03', description='rtabmap Grid/MaxGroundHeight (m)'),
+        DeclareLaunchArgument('grid_range', default_value='3.0', description='rtabmap Grid/RangeMax (m)'),
+        DeclareLaunchArgument('gyro_bias', default_value='true',
+                              description='true = EKF uses /camera/imu_unbiased from the gyro_bias node'),
+        DeclareLaunchArgument('link_refining', default_value='true', description='rtabmap RGBD/NeighborLinkRefining'),
+        DeclareLaunchArgument('odom_lin_var', default_value='0.01', description='rtabmap odom_tf_linear_variance (m^2)'),
+        DeclareLaunchArgument('odom_ang_var', default_value='0.005', description='rtabmap odom_tf_angular_variance (rad^2)'),
         DeclareLaunchArgument('odom_mode', default_value='ekf', description='ekf | handheld (carried mapping)'),
         OpaqueFunction(function=preflight),
     ])

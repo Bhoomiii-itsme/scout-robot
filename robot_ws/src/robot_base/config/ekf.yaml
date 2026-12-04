@@ -15,13 +15,16 @@ ekf_filter_node:
     base_link_frame: base_footprint
     world_frame: odom
 
-    # Wheel odometry: forward speed only (left side from LR encoder, right from RF/RR).
-    # Yaw rate is NOT used from wheels - skid-steer slip makes it unreliable.
+    # Wheel odometry: forward speed + yaw rate (left side from LR encoder, right from RF/RR).
+    # The wheel yaw rate is only a weak BACKUP (base_controller gives it variance 0.1 vs ~0.01 for the
+    # gyro, so the gyro carries ~90% of the weight). Without it, when the L515 IMU stalls (seen 4 Dec 2026
+    # after a stack restart: /camera/imu 0 Hz) the EKF keeps integrating the LAST yaw rate forever and the
+    # map turns on its own. With it, a stalled gyro falls back to the wheels instead.
     odom0: /wheel/odom
     odom0_config: [false, false, false,
                    false, false, false,
                    true,  false, false,
-                   false, false, false,
+                   false, false, true,
                    false, false, false]
     odom0_queue_size: 10
 
@@ -35,12 +38,13 @@ ekf_filter_node:
                    false, false, false]
     odom1_queue_size: 5
 
-    # L515 gyro (yaw rate). Raw topic with unite_imu_method:=2.
+    # L515 gyro (yaw rate), bias-corrected by the gyro_bias node (raw: /camera/imu, unite_imu_method:=2).
+    # The raw gyro's bias (~0.035 deg/s) made the heading drift 2.1 deg/min with the robot standing still.
     # robot_localization reads imu0_config in the IMU message frame (camera_imu_optical_frame,
     # z forward, y down), then rotates it to base_footprint. Base yaw is optical -y, so the old
     # (false, false, true) fused the roll axis and two_d_mode threw it away: yaw stayed 0.
     # All three rates on: robust to camera tilt; two_d_mode drops roll/pitch after the rotation.
-    imu0: /camera/imu
+    imu0: /camera/imu_unbiased
     imu0_config: [false, false, false,
                   false, false, false,
                   false, false, false,

@@ -24,6 +24,7 @@ setup(
     entry_points={
         'console_scripts': [
             'base_controller = robot_base.base_controller:main',
+            'gyro_bias = robot_base.gyro_bias:main',
         ],
     },
 )

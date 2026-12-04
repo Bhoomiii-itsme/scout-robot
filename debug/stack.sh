@@ -18,7 +18,7 @@ up)
   echo up;;
 down)
   for n in agent nav2 stage1; do [ -f $D/$n.pid ] && { kill -INT -- -$(cat $D/$n.pid) 2>/dev/null; rm $D/$n.pid; sleep 8; }; done
-  pkill -TERM -f "agent_nodes/lib|scout_safety/lib|nav2_|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|robot_base/base_controller|rtabmap|robot_state_publisher|realsense2_camera_node|ekf_node" 2>/dev/null; sleep 2
-  left=$(pgrep -af "agent_nodes/lib|scout_safety/lib|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|base_controller|rtabmap|realsense2_camera_node|ekf_node|robot_state_publisher|ros2 launch" | grep -v pgrep)
+  pkill -TERM -f "agent_nodes/lib|scout_safety/lib|nav2_|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|robot_base/base_controller|robot_base/gyro_bias|rtabmap|robot_state_publisher|realsense2_camera_node|ekf_node" 2>/dev/null; sleep 2
+  left=$(pgrep -af "agent_nodes/lib|scout_safety/lib|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|base_controller|gyro_bias|rtabmap|realsense2_camera_node|ekf_node|robot_state_publisher|ros2 launch" | grep -v pgrep)
   [ -z "$left" ] && echo "all stopped" || echo "STILL RUNNING: $left";;
 esac
