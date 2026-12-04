@@ -10,11 +10,13 @@ Publishes
 Checks (each can be switched off with its parameter)
   floor drop   (floor_check)   Depth rows where the camera (at camera_height, tilted by its pitch from
                                the URDF via TF base_link -> depth frame; camera_pitch_deg if no TF) must see the floor
-                               0.35-0.9 m ahead, inside the robot's width. If many pixels there read
-                               much FARTHER than the floor (stairs / ledge / hole) -> STOP after
-                               drop_frames consecutive frames. Optionally also when almost no pixel
-                               returns (invalid_is_drop; L515 returns 0 over a void, but also on
-                               some black/shiny floors -> errs on the safe side).
+                               0.35-0.9 m ahead (only the rows really in the image), inside the robot's width,
+                               cut into 8 strips. A strip is a drop when most of its returns read much FARTHER
+                               than the floor (stairs / ledge / hole). STOP when >= 3 neighbouring strips drop in
+                               drop_needed of the last drop_window checks. No return (glossy tile at a grazing
+                               angle) is 'unknown', never a drop (5 Dec 2026: it stopped Scout at random). The
+                               camera sees the floor only from ~0.7 m: the real cliff guard is the downward ToF
+                               sensors on the motor ESP32 (scout_base firmware), which this node also reports.
   close obstacle (near_check, on even with floor_check off; 5 Dec 2026)  The image straight ahead, as wide
                                as the robot, from lens height UP (overhangs such as a bed frame count): anything
                                nearer than near_stop_m, or mostly no return there (the L515 measures nothing
@@ -28,6 +30,7 @@ Checks (each can be switched off with its parameter)
                                missing battery topic a STOP.
 Starts in STOP until the first depth image and odometry arrive (fail-safe).
 """
+import collections
 import math
 import time
 
@@ -89,6 +92,62 @@ def floor_drop_metrics(depth_m, fx, fy, cx, cy, cam_h, half_width, z_min, z_max,
 
 
 
+def floor_band_assess(depth_m, fx, fy, cx, cy, cam_h, half_width, z_min, z_max, drop_ratio, pitch_up=0.0,
+                      bins=8, step=2, min_valid=0.30, min_rows=6, min_known_bins=4, min_drop_run=3):
+    """Floor check that copes with glossy floors (5 Dec 2026).
+
+    The robot's width is cut into `bins` strips (metric, so each strip covers the same width on the floor at
+    every distance). Over the floor band rows that are really IN the image, each strip is
+      'drop'    >= min_valid of its pixels return, and most of those are farther than the floor should be
+      'floor'   >= min_valid return, mostly where the floor should be
+      'unknown' too few returns (glossy tile at a grazing angle, black floor): NOT a drop any more.
+    Returns dict(verdict, labels, rows, z_seen) with verdict 'drop' only for >= min_drop_run neighbouring
+    drop strips (a real edge, not speckle), 'uncheckable' when the band is (nearly) outside the image or most
+    strips are unknown, else 'ok'. z_seen = (nearest, farthest) floor distance the band really covers.
+    """
+    h, w = depth_m.shape
+    rows = []
+    for v in range(max(int(cy) + 1, 0), h, step):
+        z = floor_z(v, fy, cy, cam_h, pitch_up)
+        if z is not None and z_min <= z <= z_max:
+            rows.append((v, z))
+    if len(rows) < min_rows:
+        return dict(verdict='uncheckable', labels=[], rows=len(rows),
+                    z_seen=(rows[-1][1], rows[0][1]) if rows else (None, None))
+    drop_cnt = np.zeros(bins); valid_cnt = np.zeros(bins); total = np.zeros(bins)
+    edges = np.linspace(-half_width, half_width, bins + 1)
+    for v, z in rows:
+        lateral = (np.arange(w) - cx) * z / fx              # metres left/right of the centre line at that range
+        b = np.searchsorted(edges, lateral) - 1
+        inside = (b >= 0) & (b < bins)
+        row = depth_m[v]
+        good = inside & (row > 0)
+        far = good & (row > z * (1.0 + drop_ratio) + 0.05)
+        total += np.bincount(b[inside], minlength=bins)[:bins]
+        valid_cnt += np.bincount(b[good], minlength=bins)[:bins]
+        drop_cnt += np.bincount(b[far], minlength=bins)[:bins]
+    labels = []
+    for i in range(bins):
+        if total[i] == 0 or valid_cnt[i] < min_valid * total[i]:
+            labels.append('unknown')
+        elif drop_cnt[i] > 0.5 * valid_cnt[i]:
+            labels.append('drop')
+        else:
+            labels.append('floor')
+    run = best = 0
+    for lab in labels:
+        run = run + 1 if lab == 'drop' else 0
+        best = max(best, run)
+    known = sum(lab != 'unknown' for lab in labels)
+    if best >= min_drop_run:
+        verdict = 'drop'
+    elif known < min_known_bins:
+        verdict = 'uncheckable'
+    else:
+        verdict = 'ok'
+    return dict(verdict=verdict, labels=labels, rows=len(rows), z_seen=(rows[-1][1], rows[0][1]))
+
+
 def near_obstacle_metrics(depth_m, fx, cx, cy, half_width, near_m, rows_below=40, step=2):
     """Return (near_fraction, valid_fraction, n) over the region straight ahead, from the top of the image down to
     rows_below pixels under the optical centre (lens height and above: no floor there within near_m), as wide as
@@ -122,13 +181,16 @@ class SafetyMonitor(Node):
         d('camera_pitch_deg', 0.0)
         d('robot_half_width', 0.12)    # m, from the URDF footprint
         d('floor_z_min', 0.35)         # m, L515 is unreliable closer than ~0.3 m
-        d('floor_z_max', 0.90)
+        d('floor_z_max', 1.20)         # 5 Dec 2026, was 0.9: the camera sees the floor only from ~0.71 m (21 cm up, 5.9 deg nose up),
+                                       # so 0.9 left 19 rows; 1.2 gives 36 and still 4 s warning at 0.15 m/s
         d('drop_ratio', 0.5)           # pixel deeper than floor*(1+ratio)+5cm counts as "drop"
         d('drop_fraction', 0.30)       # this share of floor-band pixels => drop
-        d('invalid_is_drop', True)
+        d('invalid_is_drop', False)    # unused since 5 Dec 2026: no return (glossy tile) is never a drop
         d('invalid_fraction', 0.85)
-        d('drop_frames', 3)            # consecutive frames before STOP
+        d('drop_window', 6)            # floor check: of the last this many checks (5 Hz) ...
+        d('drop_needed', 4)            # ... this many must see a drop edge before STOP
         d('check_hz', 5.0)
+        d('cliff_topic', '/base_controller/cliff')   # downward IR sensors on the motor ESP32 (always used)
         d('near_check', True)          # close-obstacle stop (independent of floor_check)
         d('near_stop_m', 0.40)         # m from the lens: nearer than this straight ahead = STOP
         d('near_fraction', 0.05)       # share of the region nearer than near_stop_m
@@ -143,7 +205,7 @@ class SafetyMonitor(Node):
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.p = {n: g(n) for n in ('floor_check', 'camera_height', 'robot_half_width', 'floor_z_min',
                                     'floor_z_max', 'drop_ratio', 'drop_fraction', 'invalid_is_drop',
-                                    'invalid_fraction', 'drop_frames', 'check_hz', 'depth_timeout_s',
+                                    'invalid_fraction', 'drop_window', 'drop_needed', 'check_hz', 'depth_timeout_s',
                                     'odom_timeout_s', 'tf_timeout_s', 'min_voltage', 'min_percentage',
                                     'require_battery', 'odom_frame', 'base_frame', 'camera_pitch_deg',
                                     'near_check', 'near_stop_m', 'near_fraction', 'near_min_valid', 'near_frames')}
@@ -152,9 +214,10 @@ class SafetyMonitor(Node):
         self.K = None
         self.last_depth = None
         self.last_depth_check = 0.0
-        self.drop_count = 0
+        self.drop_hist = collections.deque(maxlen=max(1, int(self.p['drop_window'])))
         self.floor_reason = ''
-        self.floor_metrics = (0.0, 0.0, 0)
+        self.floor_metrics = dict(verdict='off', labels=[], rows=0, z_seen=(None, None))
+        self.cliff = (None, 0.0)   # (text, monotonic time) from base_controller/cliff
         self.near_count = 0
         self.near_reason = ''
         self.last_odom = None
@@ -163,6 +226,8 @@ class SafetyMonitor(Node):
         self.create_subscription(CameraInfo, g('camera_info_topic'), self.on_info, qos_profile_sensor_data)
         self.create_subscription(Image, g('depth_topic'), self.on_depth, qos_profile_sensor_data)
         self.create_subscription(Odometry, g('odom_topic'), self.on_odom, 10)
+        self.create_subscription(String, g('cliff_topic'),
+                                 lambda m: setattr(self, 'cliff', (m.data, time.monotonic())), 10)
         self.create_subscription(BatteryState, g('battery_topic'), self.on_battery, 10)
         self.tf = Buffer()
         self.tfl = TransformListener(self.tf, self)
@@ -211,29 +276,24 @@ class SafetyMonitor(Node):
         if not self.p['floor_check']:
             self.floor_reason = ''
             return
-        drop, invalid, n = floor_drop_metrics(depth, fx, fy, cx, cy, self.p['camera_height'],
-                                              self.p['robot_half_width'], self.p['floor_z_min'],
-                                              self.p['floor_z_max'], self.p['drop_ratio'],
-                                              pitch_up=self.camera_pitch(msg.header.frame_id))
-        self.floor_metrics = (drop, invalid, n)
-        bad = (n == 0 or drop >= self.p['drop_fraction'] or
-               (self.p['invalid_is_drop'] and invalid >= self.p['invalid_fraction']))
-        self.drop_count = self.drop_count + 1 if bad else 0
-        if self.drop_count >= self.p['drop_frames']:
-            # stable text (no percentages) so /safety/status only changes when the reason does;
-            # the numbers are in the log line
-            if n == 0:
-                self.floor_reason = 'floor not checkable (band outside the image)'
-            elif drop >= self.p['drop_fraction']:
-                self.floor_reason = 'floor drop ahead (floor farther than expected)'
-            elif self.wall_close(depth, cx, cy):
-                # the L515 returns nothing closer than ~0.25 m: a wall right in front blanks the floor band too.
-                # Still a STOP, but called what it is, so the explorer backs up and turns instead of
-                # treating it as a ledge.
-                self.floor_reason = 'obstacle close ahead (wall too near for the camera)'
-            else:
-                self.floor_reason = 'floor drop ahead (no depth return where the floor should be)'
-        else:
+        res = floor_band_assess(depth, fx, fy, cx, cy, self.p['camera_height'], self.p['robot_half_width'],
+                                self.p['floor_z_min'], self.p['floor_z_max'], self.p['drop_ratio'],
+                                pitch_up=self.camera_pitch(msg.header.frame_id))
+        self.floor_metrics = res
+        # 5 Dec 2026: a drop needs a solid edge (neighbouring strips) in drop_needed of the last drop_window
+        # frames. 'uncheckable' (glossy floor, band outside the image) never stops: it is only logged.
+        self.drop_hist.append(res['verdict'] == 'drop')
+        if res['verdict'] == 'uncheckable':
+            zs = res['z_seen']
+            self.get_logger().warn(
+                f"floor check: cannot judge the floor now ({res['rows']} band rows, strips {res['labels']}, "
+                f"floor seen {zs[0] if zs[0] is None else round(zs[0], 2)}-{zs[1] if zs[1] is None else round(zs[1], 2)} m)",
+                throttle_duration_sec=30.0)
+        if sum(self.drop_hist) >= self.p['drop_needed']:
+            if self.floor_reason == '':
+                self.get_logger().warn(f"floor drop: strips {res['labels']}")
+            self.floor_reason = 'floor drop ahead (floor farther than expected)'
+        elif not any(self.drop_hist):
             self.floor_reason = ''
 
     def check_near(self, depth, fx, cx, cy):
@@ -295,6 +355,11 @@ class SafetyMonitor(Node):
                 r.append(self.floor_reason)
             if self.near_reason:
                 r.append(self.near_reason)
+        # cliff sensors: the ESP32 already blocks forward motion; this STOP makes Nav2 / the explorer react
+        # ("floor" in the text = the explorer backs up and turns). Ignored once older than 1.5 s.
+        text, t = self.cliff
+        if text and text.startswith('cliff') and now - t < 1.5:
+            r.append(f'floor drop ahead ({text.replace("cliff", "cliff sensor")})')
         if self.last_odom is None:
             r.append('waiting for odometry')
         elif now - self.last_odom > self.p['odom_timeout_s']:
@@ -324,8 +389,9 @@ class SafetyMonitor(Node):
         if status != self.last_status:
             self.last_status = status
             self.status_pub.publish(String(data=status))
-            drop, invalid, n = self.floor_metrics
-            line = f'safety: {status}  [floor band: far {drop:.0%}, no-return {invalid:.0%}, {n} px]'
+            fm = self.floor_metrics
+            strips = ''.join({'drop': 'D', 'floor': '.', 'unknown': '?'}[x] for x in fm['labels'])
+            line = f"safety: {status}  [floor: {fm['verdict']} {strips}]"
             if r:  # separate call sites: rclpy forbids one call site switching severity
                 self.get_logger().warn(line)
             else:
