@@ -253,7 +253,7 @@ def slam_nodes(context, cfg, use_ekf, handheld, use_rtabmap, vo_gpu, rtabmap_gpu
                 'Grid/RangeMax': _arg(context, 'grid_range'),
                 # Obstacles: anything from the floor up to 2 cm above the camera lens (0.2095 m) blocks
                 # Scout; things higher up (table tops) are passed under. Same band as the Nav2 costmaps.
-                'Grid/MaxObstacleHeight': '0.23',
+                'Grid/MaxObstacleHeight': '0.26',   # camera top + 2 cm (5 Dec 2026)
                 'RGBD/LinearUpdate': '0.1',
                 'RGBD/AngularUpdate': '0.1',
                 # Re-measure each new node against the previous one with the camera (visual registration) and
