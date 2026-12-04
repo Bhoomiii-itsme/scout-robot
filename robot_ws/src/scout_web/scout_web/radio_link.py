@@ -26,6 +26,9 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
     ?          send a status line now
     E <Y|N|?>  answer the explore question (Y = start exploring, N = not yet, ? = ask me again)
     M <H|A>    mode: H = human monitoring (always allowed), A = autonomous (a motion command: refused while locked)
+    V <F|B|L|R|S> drive: forward / back / turn left / turn right, kept up until stop (S, X or "stop").
+               Releases the brakes and pauses exploring; refused while the master lock is on. operator_drive
+               turns it into slow /cmd_vel_nav2, so the motion gate and the safety stop still apply.
     W CLEAR    clear the object memory (/memory/clear: object_memory, query_node, decision_node)
     Z RESET    start a new, empty map (/rtabmap/reset); the old database file is copied first (rtabmap.db.pre_reset_*)
     L <ON|OFF> MASTER LOCK. ON = motors locked whatever the operator answers; OFF = yes/continue release them.
@@ -78,6 +81,19 @@ except Exception:  # pragma: no cover
 
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+
+DRIVE_RE = re.compile(r'^(please )?(go |move |drive |turn |rotate )?(?P<d>forward|forwards|ahead|straight|back|backward|backwards|'
+                      r'reverse|left|right)( please)?$', re.I)
+
+
+def drive_word(text: str):
+    m = DRIVE_RE.match(text.strip().rstrip('.!'))
+    if not m:
+        return None
+    d = m.group('d').lower()
+    return {'forwards': 'forward', 'ahead': 'forward', 'straight': 'forward', 'backward': 'back',
+            'backwards': 'back', 'reverse': 'back'}.get(d, d)
 
 
 class RadioLink(Node):
@@ -134,6 +150,7 @@ class RadioLink(Node):
         self.reset_cli = self.create_client(EmptySrv, '/rtabmap/reset')
         self.map_reset_pub = self.create_publisher(Empty, '/map_reset', 10)
         self.memory_clear_pub = self.create_publisher(Empty, '/memory/clear', 10)
+        self.drive_pub = self.create_publisher(String, '/operator/drive', 10)
         self.last_reset = 0.0
         self.released = False
         self.op_seen = 0.0
@@ -389,6 +406,7 @@ class RadioLink(Node):
             return
         if cmd == 'X':
             self.set_release(False, 'STOP')          # first: STOP always wins
+            self.drive_pub.publish(String(data='stop'))
             self.query_pub.publish(String(data='stop'))
             self.send('K ok stop')
             if self.explore == 'Y':
@@ -407,6 +425,8 @@ class RadioLink(Node):
         elif cmd == 'Z':
             if arg.strip().upper() == 'RESET':
                 self.reset_map()
+        elif cmd == 'V':
+            self.drive({'F': 'forward', 'B': 'back', 'L': 'left', 'R': 'right'}.get(arg.strip().upper()[:1], 'stop'))
         elif cmd == 'W':
             if arg.strip().upper() == 'CLEAR':
                 self.memory_clear_pub.publish(Empty())
@@ -423,6 +443,22 @@ class RadioLink(Node):
             self.send_status()
         elif cmd == 'Q':
             self.on_packet_text(arg)
+
+    def drive(self, d: str):
+        if d == 'stop':
+            self.drive_pub.publish(String(data='stop'))
+            self.send('K ok drive stop')
+            return
+        if self.master:
+            self.send('K no the master lock is on: type "master lock off" first')
+            return
+        if self.explore == 'Y':
+            self._set_explore('N')            # pause exploring: the operator is driving
+        self.set_release(True, 'drive ' + d)
+        self.drive_pub.publish(String(data=d))
+        self.send(f'K ok drive {d}')
+        if self.safety.startswith('STOP'):
+            self.send_text('R', f'Driving {d} is set, but Scout cannot move yet: ' + self._why_locked() + '.')
 
     def to_autonomous(self):
         # never locked: switching modes is the operator's choice; the wheels still need the brakes released
@@ -462,6 +498,10 @@ class RadioLink(Node):
             text = clean_text(arg)
             if not text:
                 return
+            d = drive_word(text)
+            if d:
+                self.drive(d)
+                return
             if re.search(r'\b(switch|change|go|set|put)\b.*\bauto(nomous)?\b|^auto(nomous)?( mode)?$', text, re.I):
                 self.to_autonomous()          # same as the Autonomous button: allowed when the master lock is off
                 return
@@ -470,6 +510,7 @@ class RadioLink(Node):
                 return
             if text.lower().startswith(('stop', 'halt', 'freeze', 'abort')):
                 self.set_release(False, 'stop said')
+                self.drive_pub.publish(String(data='stop'))
                 if self.explore == 'Y':
                     self._set_explore('N')
             kind, moves = self.guard.classify(text)

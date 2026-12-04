@@ -245,3 +245,6 @@ a.ghost { text-decoration: none; display: inline-block; }
 .meter i { display: block; height: 100%; width: 0; background: var(--olive); transition: width .1s; }
 .memlist { list-style: none; padding: 0; margin: 6px 0 0; max-height: 220px; overflow: auto; font-size: .9rem; }
 .memlist li { padding: 3px 0; border-bottom: 1px solid var(--khaki); }
+.drivepad { display: grid; grid-template-columns: repeat(3, minmax(90px, 130px)); gap: 6px; justify-content: center; margin: 10px 0 2px; }
+.drivepad button { padding: 8px 6px; }
+.drivepad .stop.small { font-size: .95rem; padding: 8px 6px; }

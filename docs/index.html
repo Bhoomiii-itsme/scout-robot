@@ -87,6 +87,14 @@
       <input id="cmdText" maxlength="180" placeholder="Type or speak a command…">
       <button type="submit" class="primary">Send</button>
     </form>
+    <div class="drivepad" aria-label="Drive">
+      <span></span><button class="ghost" data-drive="F" title="Forward until STOP">▲ Forward</button><span></span>
+      <button class="ghost" data-drive="L" title="Turn left until STOP">◀ Left</button>
+      <button class="stop small" data-drive="S" title="Stop driving (locks the motors)">■ Stop</button>
+      <button class="ghost" data-drive="R" title="Turn right until STOP">Right ▶</button>
+      <span></span><button class="ghost" data-drive="B" title="Back until STOP">▼ Back</button><span></span>
+    </div>
+    <div class="hint">Drive: say or type "forward", "back", "left" or "right". Scout keeps going slowly until you say "stop" or press STOP.</div>
     <div class="chips">
       <button class="chip" data-cmd="what do you see?">What do you see?</button>
       <button class="chip" data-cmd="any hazards?">Any hazards?</button>

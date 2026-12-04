@@ -171,6 +171,8 @@ function sendCommand(text, typed) {      // typed = true only for the command bo
     return;
   }
   if (/^(stop|halt|freeze|abort)\b/i.test(text)) return sendStop();
+  const dv = driveWord(text);
+  if (dv) { $('cmdText').value = ''; return drive(dv); }
   const yn = yesNo(text);
   if (yn && (!$('askCard').hidden || text.split(' ').length <= 3)) { $('cmdText').value = ''; return answerExplore(yn === 'yes'); }   // answer to the explore question (a bare "yes" also after the card closed)
   if (/^(please )?(start|begin) (exploring|exploration|to explore)\b|^explore( the area)?( now)?$|^(continue|resume|go on|carry on|keep going)\b/i.test(text)) { $('cmdText').value = ''; return answerExplore(true); }
@@ -178,6 +180,15 @@ function sendCommand(text, typed) {      // typed = true only for the command bo
   pendingMsg.dataset.text = text;
   enqueue('Q ' + text);
   $('cmdText').value = '';
+}
+function driveWord(t) {                  // 'F' | 'B' | 'L' | 'R' | null; same words as the robot's DRIVE_RE
+  const m = t.toLowerCase().replace(/[.!]+$/, '').trim().match(/^(please )?(go |move |drive |turn |rotate )?(forward|forwards|ahead|straight|back|backward|backwards|reverse|left|right)( please)?$/);
+  if (!m) return null;
+  return { forward: 'F', forwards: 'F', ahead: 'F', straight: 'F', back: 'B', backward: 'B', backwards: 'B', reverse: 'B', left: 'L', right: 'R' }[m[3]];
+}
+function drive(d) {
+  if (d === 'S') return sendStop();
+  sendAction('V ' + d, 'drive ' + { F: 'forward', B: 'back', L: 'left', R: 'right' }[d]);
 }
 function sendAction(body, label) {        // a button that sends a radio command; the robot's K reply ticks it
   if (!R.port) { notice('Connect the radio first: this travels over the ESP-NOW link.'); return false; }
@@ -387,6 +398,7 @@ $('askVoice').addEventListener('click', askVoice);
 $('exploreBtn').addEventListener('click', () => answerExplore(true));
 $('modeHuman').addEventListener('click', () => sendAction('M H', 'Switch to human monitoring mode'));
 $('modeAuto').addEventListener('click', () => sendAction('M A', 'Switch to autonomous mode'));
+document.querySelectorAll('[data-drive]').forEach((b) => b.addEventListener('click', () => drive(b.dataset.drive)));
 $('clearMemBtn').addEventListener('click', () => {
   if (!R.port) { notice('Connect the radio first: Clear memory is sent over the ESP-NOW link.'); return; }
   $('memDlg').returnValue = ''; $('memDlg').showModal();

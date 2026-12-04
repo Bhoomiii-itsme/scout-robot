@@ -199,6 +199,8 @@ function onHeard(t) {
     if (!cmd) { hint.textContent = 'Yes? Say "Scout, " and the command in one go.'; return; }
     hint.textContent = `Heard "${t}": sending "${cmd}"`; sendCommand(cmd); return;
   }
+  const dv = typeof driveWord === 'function' ? driveWord(t) : null;   // "forward" / "go back" / "turn left" … need no "Scout"
+  if (dv) { hint.textContent = `Heard "${t}": drive`; drive(dv); return; }
   const yn = typeof yesNo === 'function' ? yesNo(t) : null;
   if (yn && $('askCard') && !$('askCard').hidden && t.split(' ').length <= 4) { hint.textContent = `Heard "${t}": ${yn}`; answerExplore(yn === 'yes'); return; }
   hint.textContent = `Heard "${t}" (ignored: start with "Scout")`;
