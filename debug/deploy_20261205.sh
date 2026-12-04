@@ -5,6 +5,8 @@
 # Already on the Jetson from the night itself: the VLM node, radio_link/STOP, voice, parser, stack.sh guard, logger.
 # New since then: Nav2 timeouts/recoveries/progress check, explorer (release timeout, goals ahead, goal heading),
 # L515 gyro 200 Hz, C++ gyro_bias (new package scout_cpp), VLM profiling, drive_recorder.py, cpu_by_process.py.
+# NOT deployed by this script: the motor ESP32 firmware (robot_base/firmware/scout_base) - flash it with the Arduino
+# IDE / arduino-cli (board "ESP32 Dev Module"); without the cliff sensors wired it behaves as before.
 # Restart afterwards:  sudo systemctl restart scout-radio scout-web scout-stack  (VLM: scout-vlm, before the stack)
 set -e
 cd "$(dirname "$0")/.."
@@ -18,6 +20,7 @@ robot_ws/src/robot_base/launch/stage1_slam.launch.py
 robot_ws/src/scout_cpp/package.xml robot_ws/src/scout_cpp/CMakeLists.txt robot_ws/src/scout_cpp/src/gyro_bias.cpp
 robot_ws/src/agent_nodes/tests/test_explorer_scoring.py
 robot_ws/src/scout_safety/scout_safety/safety_monitor.py robot_ws/src/scout_safety/test/test_near_obstacle.py
+robot_ws/src/scout_safety/test/test_floor_band.py robot_ws/src/robot_base/robot_base/base_controller.py
 robot_ws/src/agent_nodes/agent_nodes/query_node.py robot_ws/src/agent_nodes/agent_nodes/intent_parser.py
 robot_ws/src/agent_nodes/agent_nodes/frontier_explorer.py robot_ws/src/agent_nodes/tests/test_intent_parser.py
 robot_ws/src/scout_web/scout_web/radio_link.py robot_ws/src/scout_web/static/stt.js
