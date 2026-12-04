@@ -5,3 +5,7 @@ motion_module.global_time_enabled: true
 # Accelerometer 100 Hz instead of 200 (4 Dec 2026, load cut). Do NOT turn off infra/confidence here:
 # on realsense-ros 4.54.1 that drops aligned depth to 1-2 Hz (tested 3 Dec 2026).
 accel_fps: 100
+# Gyro 200 Hz, stated explicitly (5 Dec 2026, load cut): the united /camera/imu runs at the gyro rate, and
+# gyro_bias (Python) unpacks and republishes every message (~30 % of a core). 200 is one of the L515's two
+# gyro rates (200 / 400); the EKF needs far less.
+gyro_fps: 200

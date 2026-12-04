@@ -126,6 +126,7 @@ class FrontierExplorer(Node):
         p("recover_speed", 0.12)
         p("recover_turn_speed", 0.7)
         p("recover_cooldown_s", 6.0)
+        p("release_silence_s", 4.0)        # /motion/release silent this long = treat as locked (pause exploring)
         p("sensor_stop_grace_s", 3.0)       # goal ended this soon after a camera/odom dropout: retry, no recovery
         p("recover_max", 4)                # this many recoveries in a row without progress -> pause and say so
         p("cmd_topic", "/cmd_vel_recovery")   # cmd_vel_gate extra input (back-up / turn, no Nav2 goal)
@@ -272,7 +273,10 @@ class FrontierExplorer(Node):
             self.update_active("motors " + ("released" if self.motion_ok else "locked"))
 
     def check_motion_release(self) -> None:
-        if self.motion_ok and time.monotonic() - self.motion_t > 1.5:
+        # Silence only (an explicit False still pauses at once in on_motion_release). 1.5 s was too tight: the
+        # release comes at 2 Hz and, at load 15-20, arrived late often enough to cancel a goal right after it
+        # was sent (5 Dec 2026). Motion itself is still guarded by cmd_vel_gate and base_controller.
+        if self.motion_ok and time.monotonic() - self.motion_t > float(self.g("release_silence_s")):
             self.motion_ok = False
             self.update_active("motion release silent")
 
