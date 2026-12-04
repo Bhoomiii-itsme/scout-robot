@@ -15,6 +15,7 @@ Accelerometer values are passed through unchanged.
 """
 import collections
 import math
+import time
 
 import rclpy
 from nav_msgs.msg import Odometry
@@ -51,21 +52,15 @@ class GyroBias(Node):
         self.wheel_moving = abs(t.linear.x) > self.wheel_eps or abs(t.angular.z) > self.wheel_eps
 
     def on_imu(self, m):
-        self.imu_wall = self.get_clock().now().nanoseconds * 1e-9
+        self.imu_wall = time.monotonic()
         w = m.angular_velocity
         now = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         self.buf.append((now, w.x, w.y, w.z))
-        out = Imu()
-        out.header = m.header
-        out.orientation = m.orientation
-        out.orientation_covariance = m.orientation_covariance
-        out.linear_acceleration = m.linear_acceleration
-        out.linear_acceleration_covariance = m.linear_acceleration_covariance
-        out.angular_velocity_covariance = m.angular_velocity_covariance
-        out.angular_velocity.x = w.x - self.bias[0]
-        out.angular_velocity.y = w.y - self.bias[1]
-        out.angular_velocity.z = w.z - self.bias[2]
-        self.pub.publish(out)
+        # correct in place and republish the same message (no copy: this runs ~100-200 times a second)
+        w.x -= self.bias[0]
+        w.y -= self.bias[1]
+        w.z -= self.bias[2]
+        self.pub.publish(m)
         # judge each full window once (non-overlapping windows keep this cheap at ~100-200 Hz)
         if now - self.buf[0][0] < self.window_s:
             return
@@ -98,7 +93,7 @@ class GyroBias(Node):
         return True
 
     def report(self):
-        wall = self.get_clock().now().nanoseconds * 1e-9
+        wall = time.monotonic()
         if self.imu_wall is None or wall - self.imu_wall > 2.0:
             # the EKF then has no gyro: heading follows the (weak) wheel yaw rate only
             self.get_logger().warn('no /camera/imu for %s: L515 motion module stalled? restart the camera' % (
