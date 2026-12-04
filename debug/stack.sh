@@ -3,7 +3,8 @@
 # ARM_MOTORS=true arms base_controller and cmd_vel_gate WITH require_release:=true: the wheels then turn
 # only while the operator has released motion on the website (yes to "Start exploring" / "Continue");
 # STOP, "not yet" or a lost radio link lock them again.
-#   bash /workspace/debug/stack.sh up [nav2|agent]   |   bash /workspace/debug/stack.sh down
+#   bash /workspace/debug/stack.sh up [nav2|agent]   |   bash /workspace/debug/stack.sh down [force]
+#   (down refuses with exit 2 while an `up` is still running, unless `force`)
 source /workspace/robot_ws/install/setup.bash
 ARM=false; [ "${ARM_MOTORS:-false}" = true ] && ARM=true
 D=/workspace/logs/stack; mkdir -p $D
@@ -20,6 +21,9 @@ up)
   # start stays inside scout-stack.service's TimeoutStartSec=300).
   # keep the last run's logs (a freeze/power loss reboots straight into a new start, which used to wipe them)
   for f in stage1 nav2 agent; do [ -s $D/$f.log ] && mv -f $D/$f.log $D/$f.prev.log; done
+  # "starting" marker (5 Dec 2026): `down` refuses while it is here, because stopping during the start
+  # (rtabmap loading its database) can corrupt rtabmap.db. Holds the PID of this script.
+  echo $$ > $D/starting
   : > $D/stage1.log                                  # both Stage 1 parts append to it (tools grep this file)
   echo "$(date +%T) step 1/4: base controller, robot model, camera"
   setsid ros2 launch robot_base stage1_slam.launch.py part:=base motors_enabled:=$ARM require_release:=true $STAGE1_ARGS > >(quiet >> $D/stage1.log) 2>&1 & echo $! > $D/stage1.pid
@@ -47,8 +51,13 @@ up)
     # nice 10: the agents (8 Python nodes, started a couple of seconds apart by the launch file) give way to the
     # camera, odometry, Nav2 and safety; their start pushed the load from ~2 to 24 (4 Dec 2026)
     nice -n 10 setsid ros2 launch agent_nodes agent_system.launch.py map_frame:=odom > $D/agent.log 2>&1 & echo $! > $D/agent.pid; fi
+  rm -f $D/starting
   echo up;;
 down)
+  # never while the stack is still starting (marker left by `up`; a stale marker whose script is gone is ignored)
+  if [ -f $D/starting ] && kill -0 "$(cat $D/starting)" 2>/dev/null && [ "$2" != force ]; then
+    echo "STARTING: the stack is still starting (map loading); not stopped. Try again once it is up."; exit 2; fi
+  rm -f $D/starting
   for n in agent nav2 slam stage1; do [ -f $D/$n.pid ] && { kill -INT -- -$(cat $D/$n.pid) 2>/dev/null; rm $D/$n.pid; sleep 8; }; done
   # rtabmap writes its whole database on shutdown (can take >10 s on a big map). Ask it nicely (also one started
   # by hand outside the launch) and WAIT up to 30 s: killing it mid-save, or starting a new one, corrupts rtabmap.db.

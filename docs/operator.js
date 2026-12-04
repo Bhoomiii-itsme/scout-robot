@@ -223,12 +223,13 @@ function sendStop() {
   }, 1500);
 }
 // which K answer belongs to which retried command (a K for another command must not cancel its retries)
-const ACK_FOR = { V: /^drive|master lock/, M: /^mode/, E: /^(explore|not yet)/, W: /^memory/, L: /^master/, Z: /^map/ };
+const ACK_FOR = { V: /^drive|master lock/, M: /^mode/, E: /^(explore|not yet)/, W: /^memory/, L: /^master/, Z: /^map/, O: /^nodes/ };
 function onAck(text) {
   const [ok, ...rest] = text.split(' '); const what = rest.join(' ');
   if (RETRY.body) { const re = ACK_FOR[RETRY.body[0]]; if (!re || re.test(what) || ok === 'no') RETRY.body = null; }
   if (what === 'stop') { clearInterval(stopRetry); stopRetry = null; addMsg('chat', 'bot', 'Stop received.'); return; }
   if (what === 'describe') return;
+  if (/^nodes/.test(what)) return onNodesAck(ok, what);
   if (what === 'explore' || what === 'not yet') return;
   if (pendingMsg) {
     const t = pendingMsg.dataset.text;
@@ -391,7 +392,24 @@ $('resetMapBtn').addEventListener('click', () => {
 });
 $('resetYes').addEventListener('click', (e) => { e.preventDefault(); $('resetDlg').close(); sendAction('Z RESET', 'Reset the map'); });
 $('resetNo').addEventListener('click', (e) => { e.preventDefault(); $('resetDlg').close(); });
-$('stopBtn').addEventListener('click', sendStop);
+// Top-right STOP (5 Dec 2026): motors locked at once (X, retried until acknowledged), then the robot stops all
+// nodes safely (O NODES: stack.sh down, rtabmap saves its map) and the site closes its radio link once the robot
+// reports "nodes stopped". Voice "stop" and the drive pad's Stop still lock the motors only.
+let nodesStop = null;
+function stopAll() {
+  sendStop();
+  if (!R.port) return;
+  clearTimeout(nodesStop);
+  setTimeout(() => { if (R.port) { sendReliable('O NODES'); addMsg('chat', 'me', 'Stop all nodes · sending…'); } }, 300);
+  nodesStop = setTimeout(() => { nodesStop = null; addMsg('chat', 'blocked', 'No "nodes stopped" answer within 3 minutes: the radio stays connected. Check the robot.'); }, 180000);
+}
+function onNodesAck(ok, what) {
+  if (what === 'nodes stopping') { addMsg('chat', 'bot', 'Stopping all nodes (saving the map first)…'); return; }
+  clearTimeout(nodesStop); nodesStop = null;
+  if (ok === 'ok') { addMsg('chat', 'bot', 'All nodes stopped safely. Closing the radio link.'); setTimeout(disconnectRadio, 500); }
+  else addMsg('chat', 'blocked', 'Nodes not stopped: ' + what.replace(/^nodes:?\s*/, ''));
+}
+$('stopBtn').addEventListener('click', stopAll);
 $('describeBtn').addEventListener('click', () => { enqueue('D'); $('describeBtn').textContent = 'Asked…'; setTimeout(() => { $('describeBtn').textContent = 'Describe now'; }, 3000); });
 $('cmdText').addEventListener('input', (e) => { if (e.isTrusted && e.inputType) delete $('cmdText').dataset.voice; });
 $('cmdForm').addEventListener('submit', (e) => { e.preventDefault(); sendCommand($('cmdText').value, !$('cmdText').dataset.voice); delete $('cmdText').dataset.voice; });

@@ -40,6 +40,11 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
                never for speech; Q text that mentions the master lock is refused here too. The state is saved
                in master_lock_file and survives reboots; no file = ON.
 
+    O NODES    STOP + stop all nodes (the site's top-right STOP button sends X first, then this): the motors are
+               locked at once, then `stack.sh down` runs in the background (rtabmap saves its map). The robot answers
+               "K ok nodes stopping", then "K ok nodes stopped" (or "K no nodes ..."); the site then closes its radio
+               link. Refused while the stack is still starting (stopping then could corrupt rtabmap.db). This node,
+               the web console and the VLM keep running, so the stack can be started again without a reboot.
     H          operator heartbeat (the site sends it every 0.4 s while connected)
 
 LATE COMMANDS ARE DROPPED: one thread only reads the radio (H and X are handled right there); every other
@@ -79,6 +84,7 @@ from scout_web.command_filter import MotionGuard, clean_text
 import re
 import glob
 import os
+import subprocess
 
 from scout_web.radio_proto import frame, rylr_parse, rylr_send, split_text, unframe
 
@@ -125,6 +131,7 @@ class RadioLink(Node):
         p('explore_repeat_s', 30.0, ro)        # repeat the question while unanswered
         p('explore_reask_s', 0.0, ro)          # after "not yet": ask again after this long (0 = only on request)
         p('rtabmap_db', '/root/.ros/rtabmap.db', ro)   # copied before a map reset
+        p('stack_script', '/workspace/debug/stack.sh', ro)   # O NODES runs "<it> down"
         p('operator_timeout_s', 1.5, ro)       # release drops when the operator has been silent this long
         p('max_cmd_age_s', 2.0, ro)            # a command that waited longer than this (robot busy) is ignored
         p('master_lock_file', '/workspace/debug/state/master_lock', ro)   # 'on' / 'off'; missing = on
@@ -180,6 +187,7 @@ class RadioLink(Node):
         self.create_timer(30.0, self.link_report)
         self.cmd_q: queue.Queue = queue.Queue(maxsize=50)    # (time read, body) for the worker
         self.resetting = False
+        self.stopping_nodes = False
         self.rx_thread = threading.Thread(target=self.radio_loop, daemon=True)
         self.rx_thread.start()
         self.cmd_thread = threading.Thread(target=self.command_loop, daemon=True)
@@ -489,6 +497,9 @@ class RadioLink(Node):
             self.send_status()
         elif cmd == 'Q':
             self.on_packet_text(arg)
+        elif cmd == 'O':
+            if arg.strip().upper() == 'NODES':
+                self.stop_nodes()
 
     def drive(self, d: str):
         if d == 'stop':
@@ -523,6 +534,35 @@ class RadioLink(Node):
         self._set_explore('Y')
         self.set_release(True, 'autonomous mode')
         self.create_timer_once(2.0, self._report_release)
+
+    def stop_nodes(self):
+        """STOP, then stop the whole stack in the background (stack.sh down waits for rtabmap to save)."""
+        self.run_command('X')                       # motors locked first, whatever happens next
+        if self.stopping_nodes:
+            self.send('K ok nodes stopping')
+            return
+        self.stopping_nodes = True
+        self.send('K ok nodes stopping')
+        self.send_text('R', 'Stopping all nodes safely (the map is saved first, up to a minute).')
+        threading.Thread(target=self._stop_nodes_bg, daemon=True).start()
+
+    def _stop_nodes_bg(self):
+        try:
+            r = subprocess.run(['bash', str(self.g('stack_script')), 'down'], capture_output=True, text=True,
+                               timeout=180)
+            last = (r.stdout.strip().splitlines() or [''])[-1]
+            self.get_logger().warn(f'operator stopped all nodes: rc={r.returncode} {last}')
+            if r.returncode == 2:
+                self.send('K no nodes: Scout is still starting (map loading); press STOP again once it is up')
+            elif last == 'all stopped':
+                self.send('K ok nodes stopped')
+            else:
+                self.send(f'K no nodes: {last[:120] or "stack.sh down failed"}')
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().error(f'stopping the nodes failed: {exc}')
+            self.send(f'K no nodes: {str(exc)[:120]}')
+        finally:
+            self.stopping_nodes = False
 
     def reset_map(self):
         now = time.monotonic()
