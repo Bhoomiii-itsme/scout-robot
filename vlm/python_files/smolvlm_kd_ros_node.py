@@ -48,6 +48,7 @@ from transformers import AutoModelForVision2Seq, AutoProcessor
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image as ImageMsg
 from std_msgs.msg import Empty, String
 from sensor_msgs.msg import CameraInfo
@@ -154,18 +155,19 @@ class KdVlmNode(Node):
         self.new_pub = self.create_publisher(String, "/vlm/new_objects", 10)
         # callbacks only keep the newest raw message; decoding happens in the worker, when needed
         self.lock = threading.Lock()
-        self.rgb = self.depth = None
         self.asked = threading.Event()
         self.stopping = threading.Event()
-        # On-demand frames (4 Dec 2026): rclpy unpacks EVERY image a subscription receives (~0.6-0.9 MB each,
-        # 6-10/s), which cost ~40 % of a CPU core although YOLO uses one frame per check. The image
-        # subscriptions now exist only while the worker asks for a frame (once per detect_period).
-        # Subscriptions are created and destroyed only in the executor thread (self.pump timer).
-        self.want = threading.Event()      # worker wants a fresh rgb (+ depth) pair
-        self.got = threading.Event()       # pump: fresh frames stored (or gave up waiting)
-        self.subs = None                   # (rgb_sub, depth_sub, opened_at) while a frame is wanted
-        self.fresh_rgb = self.fresh_depth = False
-        self.create_timer(0.05, self.pump)
+        # Raw frames (5 Dec 2026): rclpy unpacking EVERY image (~0.6-0.9 MB, 6-10/s) cost ~40 % of a core,
+        # so on 4 Dec the image subscriptions were opened only while a frame was wanted. Under full CPU a
+        # fresh subscription got no frame within frame_timeout, so YOLO never ran and no caption came out
+        # (not even on /vlm/trigger). Now the subscriptions stay open with raw=True: the callback keeps
+        # only the newest serialized bytes, and the worker unpacks the one pair it uses.
+        self.rgb_raw = self.depth_raw = None   # (arrival monotonic, bytes)
+        self.frame_new = threading.Condition(self.lock)
+        self.create_subscription(ImageMsg, "/camera/color/image_raw", self.on_rgb,
+                                 qos_profile_sensor_data, raw=True)
+        self.create_subscription(ImageMsg, "/camera/aligned_depth_to_color/image_raw", self.on_depth,
+                                 qos_profile_sensor_data, raw=True)
         self.create_subscription(Empty, "/vlm/trigger", lambda _m: self.asked.set(), 10)
         self.seen = {}           # class name -> last time seen (monotonic)
         self.memory = []         # object_memory's list: [{label, frame, x, y, ...}]
@@ -225,44 +227,31 @@ class KdVlmNode(Node):
                    and math.hypot(o["x"] - x, o["y"] - y) <= same_radius(lab, self.a.known_radius, w, o.get("width_m"))
                    for o in self.memory)
 
-    def on_rgb(self, msg):
+    def on_rgb(self, raw):
         with self.lock:
-            self.rgb = msg; self.fresh_rgb = True
+            self.rgb_raw = (time.monotonic(), raw)
+            self.frame_new.notify_all()
 
-    def on_depth(self, msg):
+    def on_depth(self, raw):
         with self.lock:
-            self.depth = msg; self.fresh_depth = True
-
-    def pump(self):
-        """Executor thread: open the image subscriptions while a frame is wanted, close them once a fresh
-        colour frame (and depth, up to depth_wait s longer) has arrived, or after frame_timeout s."""
-        now = time.monotonic()
-        if self.want.is_set() and self.subs is None:
-            with self.lock:
-                self.fresh_rgb = self.fresh_depth = False
-            self.subs = (self.create_subscription(ImageMsg, "/camera/color/image_raw", self.on_rgb,
-                                                  qos_profile_sensor_data),
-                         self.create_subscription(ImageMsg, "/camera/aligned_depth_to_color/image_raw",
-                                                  self.on_depth, qos_profile_sensor_data), now)
-            return
-        if self.subs is None:
-            return
-        with self.lock:
-            fr, fd = self.fresh_rgb, self.fresh_depth
-        waited = now - self.subs[2]
-        if (fr and (fd or waited > self.a.depth_wait)) or waited > self.a.frame_timeout:
-            self.destroy_subscription(self.subs[0]); self.destroy_subscription(self.subs[1])
-            self.subs = None
-            self.want.clear(); self.got.set()
+            self.depth_raw = (time.monotonic(), raw)
+            self.frame_new.notify_all()
 
     def grab(self):
-        """Worker thread: ask pump for a fresh frame pair; returns (rgb, depth) or (None, None)."""
-        self.got.clear(); self.want.set()
-        self.got.wait(self.a.frame_timeout + 1.0)
+        """Worker thread: the newest colour frame that arrived after this call (up to frame_timeout s), with
+        the newest depth that arrived within depth_wait s of it; returns (rgb, depth) or (None, None)."""
+        asked_at = time.monotonic()
         with self.lock:
-            if not self.fresh_rgb:
+            if not self.frame_new.wait_for(lambda: self.rgb_raw is not None and self.rgb_raw[0] >= asked_at,
+                                           timeout=self.a.frame_timeout):
                 return None, None
-            return self.rgb, (self.depth if self.fresh_depth else None)
+            t_rgb, rgb_b = self.rgb_raw
+            self.frame_new.wait_for(lambda: self.depth_raw is not None and self.depth_raw[0] >= t_rgb - 0.3,
+                                    timeout=self.a.depth_wait)
+            d = self.depth_raw
+        rgb = deserialize_message(rgb_b, ImageMsg)
+        depth = deserialize_message(d[1], ImageMsg) if d is not None and abs(d[0] - t_rgb) <= self.a.depth_wait else None
+        return rgb, depth
 
     def loop(self):
         a = self.a
@@ -373,10 +362,10 @@ def main():
     ap.add_argument("--confirm", type=int, default=1, help="checks in a row before a class counts (default 1 = seen once is enough)")
     ap.add_argument("--detect_period", type=float, default=1.0, help="YOLO check every N s (default 1)")
     ap.add_argument("--frame_timeout", type=float, default=2.0, help="give up on a frame after N s (default 2)")
-    # 1.5 s (was 0.6): the subscriptions are opened fresh for each check and depth runs ~5 Hz under load, so 0.6 s
-    # often ended with no depth -> no distance -> the object could not be placed in memory (4 Dec 2026)
+    # 1.5 s (was 0.6): depth runs ~5 Hz under load, so 0.6 s often ended with no depth -> no distance ->
+    # the object could not be placed in memory (4 Dec 2026)
     ap.add_argument("--depth_wait", type=float, default=1.5,
-                    help="after subscribing, wait up to N s for depth once colour has arrived (default 1.5)")
+                    help="wait up to N s for depth once colour has arrived (default 1.5)")
     ap.add_argument("--min_gap", type=float, default=3.0, help="never caption closer than N s (default 3)")
     ap.add_argument("--forget", type=float, default=120.0,
                     help="a class counts as new if unseen for N s (default 120)")
