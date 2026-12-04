@@ -163,10 +163,28 @@ class SafetyMonitor(Node):
                 self.floor_reason = 'floor not checkable (band outside the image)'
             elif drop >= self.p['drop_fraction']:
                 self.floor_reason = 'floor drop ahead (floor farther than expected)'
+            elif self.wall_close(depth, cx, cy):
+                # the L515 returns nothing closer than ~0.25 m: a wall right in front blanks the floor band too.
+                # Still a STOP, but called what it is, so the explorer backs up and turns instead of
+                # treating it as a ledge.
+                self.floor_reason = 'obstacle close ahead (wall too near for the camera)'
             else:
                 self.floor_reason = 'floor drop ahead (no depth return where the floor should be)'
         else:
             self.floor_reason = ''
+
+    @staticmethod
+    def wall_close(depth, cx, cy) -> bool:
+        """Centre of the image (straight ahead, at and just below lens height): mostly no return or nearer
+        than 0.6 m -> something stands right in front (a void would show far readings or none only low down)."""
+        h, w = depth.shape
+        c = depth[max(0, int(cy) - 40):min(h, int(cy) + 40), max(0, int(cx) - 60):min(w, int(cx) + 60)]
+        if c.size == 0:
+            return False
+        valid = c[c > 0]
+        if valid.size < 0.3 * c.size:
+            return True
+        return float(np.median(valid)) < 0.6
 
     # ---------------------------------------------------------------- decide
     def reasons(self):

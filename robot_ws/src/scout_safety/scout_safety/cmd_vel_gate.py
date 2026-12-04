@@ -53,6 +53,10 @@ class CmdVelGate(Node):
         self.declare_parameter('output_topic', '/cmd_vel', ro)
         self.declare_parameter('max_linear', 0.25, ro)      # m/s (robot limit)
         self.declare_parameter('max_angular', 1.2, ro)      # rad/s
+        # While a safety stop is on (floor drop, obstacle), straight REVERSE at most this fast, and turning ON THE
+        # SPOT, still pass, so the operator / the explorer's recovery can back away and turn (0 = off).
+        # Anything with forward speed stays blocked.
+        self.declare_parameter('reverse_on_stop', 0.12, ro)
         self.declare_parameter('input_timeout', 0.5)        # s
         self.declare_parameter('stop_topics', ['/safety/stop'], ro)
         self.declare_parameter('stop_timeout', 1.0)         # s, stale stop source => STOP
@@ -154,6 +158,20 @@ class CmdVelGate(Node):
                     f'({self.blocked_count} dropped)', throttle_duration_sec=2.0)
             return
         why = self.stopped_reason()
+        rev = float(self.get_parameter('reverse_on_stop').value)
+        reverse = msg.linear.x < 0.0 and abs(msg.angular.z) < 0.05
+        spin = abs(msg.linear.x) < 0.01 and msg.angular.z != 0.0
+        if why and rev > 0.0 and (reverse or spin) and 'silent' not in why:
+            out = Twist()
+            if reverse:
+                out.linear.x = max(msg.linear.x, -rev)
+            else:
+                out.angular.z = max(-self.max_w, min(self.max_w, msg.angular.z))
+            self.get_logger().warn(f'STOPPED ({why}): letting {"reverse" if reverse else "turn on the spot"} through',
+                                   throttle_duration_sec=2.0)
+            self.pub.publish(out)
+            self.zero_sent = False
+            return
         if why:
             self.blocked_count += 1
             self.get_logger().warn(f'STOPPED ({why}): dropping cmd_vel', throttle_duration_sec=2.0)
@@ -176,7 +194,7 @@ class CmdVelGate(Node):
         self._check_release()
         if self.last_in is not None and time.monotonic() - self.last_in > self.input_timeout:
             self.send_zero()
-        if self.stopped_reason():
+        if self.stopped_reason() and (self.last_in is None or time.monotonic() - self.last_in > self.input_timeout):
             self.send_zero()
         self.publish_state()
 

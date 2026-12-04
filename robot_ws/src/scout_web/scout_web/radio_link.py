@@ -455,8 +455,10 @@ class RadioLink(Node):
         if self.master:
             self.send('K no the master lock is on: type "master lock off" first')
             return
-        if self.explore == 'Y':
-            self._set_explore('N')            # pause exploring: the operator is driving
+        if self.mode == 'A':
+            # the operator takes over: human mode stops the explorer and the decision engine's goals
+            self.query_pub.publish(String(data='switch to human monitoring mode'))
+            self.send_text('R', 'Switched to Human monitoring: you are driving now.')
         self.set_release(True, 'drive ' + d)
         self.drive_pub.publish(String(data=d))
         self.send(f'K ok drive {d}')
@@ -464,11 +466,20 @@ class RadioLink(Node):
             self.send_text('R', f'Driving {d} is set, but Scout cannot move yet: ' + self._why_locked() + '.')
 
     def to_autonomous(self):
-        # never locked: switching modes is the operator's choice; the wheels still need the brakes released
-        # a mode switch is not itself motion: the wheels still turn only while released (yes/continue)
+        # never refused. Autonomous means "drive on your own": it also takes the brakes off (and approves
+        # exploring) unless the master lock is on. STOP / "not yet" / a lost link put them back on.
         self.query_pub.publish(String(data='switch to autonomous mode'))
-        self.get_logger().info('radio: mode -> autonomous (master lock off)')
         self.send('K ok mode')
+        if self.master:
+            self.get_logger().info('radio: mode -> autonomous (master lock ON: brakes stay on)')
+            self.send_text('R', 'Autonomous mode, but the master lock is on, so Scout stays still. '
+                                'Type "master lock off" to let it drive.')
+            return
+        self.get_logger().info('radio: mode -> autonomous, brakes off')
+        self.mode = 'A'
+        self._set_explore('Y')
+        self.set_release(True, 'autonomous mode')
+        self.create_timer_once(2.0, self._report_release)
 
     def reset_map(self):
         now = time.monotonic()

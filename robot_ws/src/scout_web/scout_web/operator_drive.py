@@ -1,4 +1,4 @@
-"""operator_drive: "forward" / "back" / "left" / "right" from the operator, held until "stop".
+"""operator_drive: "forward" / "back" until "stop"; "left" / "right" turn on the spot by turn_deg (90) and stop.
 
 Subscribes: /operator/drive (String: forward | back | left | right | stop), /motion/release (Bool).
 Publishes:  Twist on output_topic (default /cmd_vel_nav2, the motion gate's input) at rate_hz while a
@@ -10,8 +10,12 @@ The drive stops by itself when the release drops (STOP, "not yet", lost radio li
 """
 from __future__ import annotations
 
+import math
+import time
+
 import rclpy
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
@@ -27,9 +31,18 @@ class OperatorDrive(Node):
         p("linear_speed", 0.12)      # m/s (firmware stalls below ~0.09 m/s per wheel)
         p("angular_speed", 0.7)      # rad/s (in-place turn: ~0.11 m/s per wheel)
         p("rate_hz", 10.0)
+        p("turn_deg", 90.0)          # left / right turn this far, then stop
+        p("turn_lead_deg", 8.0)      # stop this much early (the robot coasts a little)
+        p("odom_topic", "/odometry/filtered")
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.v, self.w = float(g("linear_speed")), float(g("angular_speed"))
         self.dir = "stop"
+        self.yaw = None
+        self.turned = 0.0
+        self.last_yaw = None
+        self.turn_t0 = 0.0
+        self.turn_goal = math.radians(float(g("turn_deg")) - float(g("turn_lead_deg")))
+        self.create_subscription(Odometry, str(g("odom_topic")), self.on_odom, 10)
         self.pub = self.create_publisher(Twist, str(g("output_topic")), 10)
         self.state_pub = self.create_publisher(String, "/operator/drive_state", LATCHED)
         self.create_subscription(String, "/operator/drive", self.on_drive, 10)
@@ -46,9 +59,15 @@ class OperatorDrive(Node):
             for _ in range(3):
                 self.pub.publish(Twist())   # one clean zero for the gate
 
+    def on_odom(self, m: Odometry) -> None:
+        q = m.pose.pose.orientation
+        self.yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
     def on_drive(self, m: String) -> None:
         d = (m.data or "").strip().lower()
         if d in ("forward", "back", "left", "right", "stop"):
+            if d in ("left", "right"):
+                self.turned, self.last_yaw, self.turn_t0 = 0.0, self.yaw, time.monotonic()
             self.set_dir(d, "operator")
 
     def on_release(self, m: Bool) -> None:
@@ -58,6 +77,17 @@ class OperatorDrive(Node):
     def tick(self) -> None:
         if self.dir == "stop":
             return
+        if self.dir in ("left", "right"):
+            if self.yaw is not None and self.last_yaw is not None:
+                dy = math.atan2(math.sin(self.yaw - self.last_yaw), math.cos(self.yaw - self.last_yaw))
+                self.turned += abs(dy)
+            self.last_yaw = self.yaw
+            # no odometry: time-based fallback; never longer than 3x the nominal turn time
+            nominal = self.turn_goal / max(self.w, 0.1)
+            el = time.monotonic() - self.turn_t0
+            if self.turned >= self.turn_goal or (self.yaw is None and el >= nominal) or el >= 3 * nominal + 2:
+                self.set_dir("stop", f"turned {math.degrees(self.turned):.0f} deg")
+                return
         t = Twist()
         if self.dir == "forward":
             t.linear.x = self.v

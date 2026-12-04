@@ -190,20 +190,18 @@ function listenStop(keepPref) {
   $('micLevel').style.width = '0';
   if (!keepPref) localStorage.removeItem('scoutOp.listen');
 }
-function onHeard(t) {
+function onHeard(t) {             // no wake word needed: every phrase is a command ("Scout, …" still works)
   const hint = $('listenHint');
   if (/\b(stop|halt|freeze)\b/i.test(t)) { hint.textContent = `Heard "${t}": STOP`; sendStop(); return; }
   const m = t.match(WAKE);
-  if (m) {
-    const cmd = t.slice(m[0].length).trim();
-    if (!cmd) { hint.textContent = 'Yes? Say "Scout, " and the command in one go.'; return; }
-    hint.textContent = `Heard "${t}": sending "${cmd}"`; sendCommand(cmd); return;
-  }
-  const dv = typeof driveWord === 'function' ? driveWord(t) : null;   // "forward" / "go back" / "turn left" … need no "Scout"
+  const cmd = (m ? t.slice(m[0].length) : t).trim();
+  if (!cmd) return;
+  const dv = typeof driveWord === 'function' ? driveWord(cmd) : null;
   if (dv) { hint.textContent = `Heard "${t}": drive`; drive(dv); return; }
-  const yn = typeof yesNo === 'function' ? yesNo(t) : null;
-  if (yn && $('askCard') && !$('askCard').hidden && t.split(' ').length <= 4) { hint.textContent = `Heard "${t}": ${yn}`; answerExplore(yn === 'yes'); return; }
-  hint.textContent = `Heard "${t}" (ignored: start with "Scout")`;
+  const yn = typeof yesNo === 'function' ? yesNo(cmd) : null;
+  if (yn && cmd.split(' ').length <= 4) { hint.textContent = `Heard "${t}": ${yn}`; answerExplore(yn === 'yes'); return; }
+  if (!m && cmd.split(' ').length < 2) { hint.textContent = `Heard "${t}" (one word: ignored)`; return; }   // stray single words
+  hint.textContent = `Heard "${t}": sending "${cmd}"`; sendCommand(cmd);
 }
 if ($('listenBtn')) {
   $('listenBtn').addEventListener('click', () => { if (LISTEN.starting) return; if (LISTEN.on) listenStop(); else listenStart(); });

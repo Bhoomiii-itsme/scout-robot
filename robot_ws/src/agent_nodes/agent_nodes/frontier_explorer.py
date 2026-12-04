@@ -16,6 +16,11 @@ When no frontier is left it keeps ROAMING: a random free spot roam_min_m..roam_m
 and away from recent goals, so Scout keeps moving (Nav2 avoids obstacles) until stopped. The decision
 engine's goals (goal_mux priority 2) override these (priority 1).
 
+Recovery (4 Dec 2026): in autonomous mode, a floor drop / obstacle safety stop, or a goal Nav2 gives up on
+(wall in the way), cancels the goal, marks the spot ahead as no-go, BACKS UP (recover_back_s at
+recover_speed, which cmd_vel_gate lets through even during a safety stop), then turns 90 degrees towards
+the side with more unexplored edge cells (left or right; 50/50 when equal) and explores on from there.
+
 Hazards (added 4 Dec 2026): a CRITICAL alert from the decision engine (/agent_decisions) cancels the
 explore goal and pauses exploring for hazard_pause_s; every hazard with a known place (CRITICAL or
 WARNING) becomes a keep-out circle (hazard_keepout_m) that frontier and roam goals avoid until the map
@@ -34,7 +39,8 @@ import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
 from nav2_msgs.action import NavigateToPose
-from nav_msgs.msg import OccupancyGrid
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import OccupancyGrid, Odometry
 from nav_msgs.srv import GetMap
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -111,6 +117,13 @@ class FrontierExplorer(Node):
         p("require_autonomous", True)      # drive only in AUTONOMOUS_AGENT mode (human mode: no self-driving)
         p("roam", True)                    # no frontier left: keep moving to random free spots
         p("roam_min_m", 0.8)
+        p("recover", True)                 # back up + turn towards unexplored space on a drop / wall
+        p("recover_back_s", 2.0)
+        p("recover_speed", 0.12)
+        p("recover_turn_speed", 0.7)
+        p("recover_cooldown_s", 6.0)
+        p("recover_max", 4)                # this many recoveries in a row without progress -> pause and say so
+        p("cmd_topic", "/cmd_vel_nav2")
         p("hazard_pause_s", 15.0)          # CRITICAL alert: stop exploring this long
         p("hazard_keepout_m", 1.5)         # no explore/roam goal this close to a remembered hazard
         p("roam_max_m", 3.0)          # ... in a map with at least this many known cells (fresh map: wait)
@@ -145,6 +158,15 @@ class FrontierExplorer(Node):
         self.create_subscription(Bool, "/explore/approved", self.on_approved, LATCHED)
         self.create_subscription(String, "/agent_mode", self.on_mode, 10)
         self.create_subscription(Empty, "/map_reset", self.on_map_reset, 10)
+        self.safety = "UNKNOWN"
+        self.odom_yaw: Optional[float] = None
+        self.rec = None                 # recovery state: dict(phase, t0, side, turned, last_yaw)
+        self.rec_done_t = 0.0
+        self.rec_count = 0
+        self.cmd_pub = self.create_publisher(Twist, str(g("cmd_topic")), 10)
+        self.create_subscription(String, "/safety/status", lambda m: setattr(self, "safety", m.data), LATCHED)
+        self.create_subscription(Odometry, "/odometry/filtered", self.on_odom, 10)
+        self.create_timer(0.1, self.recover_tick)
         self.hazards: List[Tuple[float, float]] = []   # map frame
         self.paused_until = 0.0
         if AgentDecisionMsg is not None:
@@ -253,6 +275,91 @@ class FrontierExplorer(Node):
             h.cancel_goal_async()
 
     # ------------------------------------------------------------------ goal choice
+    # ------------------------------------------------------------------ recovery (drop / wall)
+    def on_odom(self, m: Odometry) -> None:
+        q = m.pose.pose.orientation
+        self.odom_yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+    def robot_pose(self, frame: str) -> Optional[Tuple[float, float, float]]:
+        try:
+            t = self.tf.lookup_transform(frame, self.g("base_frame"), Time())
+        except TransformException:
+            return None
+        q = t.transform.rotation
+        return (t.transform.translation.x, t.transform.translation.y,
+                math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
+
+    def pick_side(self) -> str:
+        """'left' or 'right': the side with more unexplored edge (frontier) cells within 2.5 m; 50/50 on a tie."""
+        m = self.map
+        left = right = 0
+        pose = self.robot_pose(m.header.frame_id or self.g("map_frame")) if m is not None else None
+        if pose is not None:
+            i = m.info
+            grid = np.asarray(m.data, dtype=np.int8).reshape(i.height, i.width)
+            rows, cols = np.nonzero(find_frontiers(grid))
+            xs = i.origin.position.x + (cols + 0.5) * i.resolution - pose[0]
+            ys = i.origin.position.y + (rows + 0.5) * i.resolution - pose[1]
+            near = np.hypot(xs, ys) <= 2.5
+            rel = np.arctan2(ys, xs) - pose[2]
+            rel = np.arctan2(np.sin(rel), np.cos(rel))
+            left = int(np.count_nonzero(near & (rel > math.radians(20)) & (rel < math.radians(160))))
+            right = int(np.count_nonzero(near & (rel < -math.radians(20)) & (rel > -math.radians(160))))
+        side = "left" if left > right else "right" if right > left else random.choice(("left", "right"))
+        self.get_logger().info(f"recovery: unexplored edge cells left {left}, right {right} -> turn {side}")
+        return side
+
+    def start_recovery(self, why: str) -> None:
+        now = time.monotonic()
+        if not self.g("recover") or self.rec is not None or now - self.rec_done_t < float(self.g("recover_cooldown_s")):
+            return
+        self.rec_count += 1
+        if self.rec_count > int(self.g("recover_max")):
+            self.paused_until = now + 30.0
+            self.rec_count = 0
+            self.reply.publish(String(data="I keep running into drops or walls here, so I'm pausing for 30 s. "
+                                           "Drive me somewhere more open, or say stop."))
+            return
+        self.cancel()
+        pose = self.robot_pose(self.map.header.frame_id or self.g("map_frame")) if self.map is not None else None
+        if pose is not None:          # the spot ahead is no-go for explore / roam goals
+            self.blacklist.append((pose[0] + 0.5 * math.cos(pose[2]), pose[1] + 0.5 * math.sin(pose[2])))
+        self.get_logger().warn(f"recovery ({why}): backing up, then turning towards unexplored space")
+        self.set_state(f"recovering from {why}: backing up")
+        self.rec = {"phase": "back", "t0": now, "why": why}
+
+    def recover_tick(self) -> None:
+        r = self.rec
+        if r is None:
+            return
+        if not self.approved:                       # STOP / human mode / brakes on: abandon at once
+            self.rec = None
+            self.cmd_pub.publish(Twist())
+            return
+        now = time.monotonic()
+        t = Twist()
+        if r["phase"] == "back":
+            if now - r["t0"] < float(self.g("recover_back_s")):
+                t.linear.x = -abs(float(self.g("recover_speed")))
+            else:
+                r.update(phase="turn", side=self.pick_side(), t0=now, turned=0.0, last_yaw=self.odom_yaw)
+                self.set_state(f"recovering from {r['why']}: turning {r['side']}")
+        if r["phase"] == "turn":
+            if self.odom_yaw is not None and r["last_yaw"] is not None:
+                d = self.odom_yaw - r["last_yaw"]
+                r["turned"] += abs(math.atan2(math.sin(d), math.cos(d)))
+            r["last_yaw"] = self.odom_yaw
+            w = abs(float(self.g("recover_turn_speed")))
+            if r["turned"] >= math.radians(82) or now - r["t0"] > 3 * (math.pi / 2) / w + 2:
+                self.cmd_pub.publish(Twist())
+                self.rec = None
+                self.rec_done_t = now
+                self.set_state("exploring")
+                self.get_logger().info(f"recovery done (turned {math.degrees(r['turned']):.0f} deg)")
+                return
+            t.angular.z = w if r["side"] == "left" else -w
+        self.cmd_pub.publish(t)
+
     def robot_xy(self, frame: str) -> Optional[Tuple[float, float]]:
         try:
             t = self.tf.lookup_transform(frame, self.g("base_frame"), Time())
@@ -340,7 +447,10 @@ class FrontierExplorer(Node):
     def tick(self) -> None:
         if self.approved:
             self.refresh_map()
-        if not self.approved or self.busy:
+        if not self.approved or self.busy or self.rec is not None:
+            return
+        if self.safety.startswith("STOP") and ("floor" in self.safety or "obstacle" in self.safety):
+            self.start_recovery("a floor drop" if "floor" in self.safety else "an obstacle")
             return
         if time.monotonic() < self.paused_until:
             return
@@ -418,7 +528,10 @@ class FrontierExplorer(Node):
         if status != GoalStatus.STATUS_SUCCEEDED and self.approved:
             self.blacklist.append(self.goal_xy_map)
             self.get_logger().info(f"explore goal ended with status {status}: blacklisted, picking another")
+            if status == GoalStatus.STATUS_ABORTED:          # Nav2 gave up: wall / no way through
+                self.start_recovery("a wall")
         elif status == GoalStatus.STATUS_SUCCEEDED:
+            self.rec_count = 0
             self.get_logger().info("explore goal reached")
 
 
