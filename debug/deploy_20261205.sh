@@ -33,7 +33,10 @@ done
 scp -q vlm/python_files/smolvlm_kd_ros_node.py $J:Desktop/Scout_robot/vlm/python_files/
 ssh $J 'sudo -n install -m 755 Desktop/Scout_robot/capstone_slam/debug/power_log.sh /usr/local/bin/scout_power_log.sh'
 echo "copied; rebuilding"
-ssh $J 'docker exec scout_auto bash -c "source /opt/ros/humble/install/setup.bash; source /workspace/deps_ws/install/setup.bash; cd /workspace/robot_ws && colcon build --symlink-install --packages-select agent_nodes scout_web nav2_scout robot_base scout_cpp 2>&1 | tail -3; cd src/agent_nodes && python3 -m pytest -q tests/test_intent_parser.py tests/test_explorer_scoring.py 2>&1 | tail -1; ls /workspace/robot_ws/install/scout_cpp/lib/scout_cpp/gyro_bias && echo C++ gyro_bias built || echo C++ gyro_bias NOT built: the Python one will be used"'
+# The Jetson boots with its clock in 2000, so copied files look OLDER than the installed copies (2026) and colcon
+# skips them (5 Dec 2026: Nav2 kept its old params after a "successful" build). Removing the installed data
+# folders first forces fresh copies.
+ssh $J 'docker exec scout_auto bash -c "source /opt/ros/humble/install/setup.bash; source /workspace/deps_ws/install/setup.bash; cd /workspace/robot_ws/install && rm -rf nav2_scout/share/nav2_scout/config nav2_scout/share/nav2_scout/behavior_trees nav2_scout/share/nav2_scout/launch robot_base/share/robot_base/launch robot_base/share/robot_base/config scout_web/share/scout_web/static && cd /workspace/robot_ws && colcon build --symlink-install --packages-select agent_nodes scout_web nav2_scout robot_base scout_cpp 2>&1 | tail -3; cd src/agent_nodes && python3 -m pytest -q tests/test_intent_parser.py tests/test_explorer_scoring.py 2>&1 | tail -1; ls /workspace/robot_ws/install/scout_cpp/lib/scout_cpp/gyro_bias && echo C++ gyro_bias built || echo C++ gyro_bias NOT built: the Python one will be used"'
 echo "done. Restart: sudo systemctl restart scout-vlm, then scout-radio scout-web scout-stack"
 echo "Then measure:  sudo python3 ~/Desktop/Scout_robot/capstone_slam/debug/cpu_by_process.py 20"
 echo "  VLM stages:   grep profile ~/Desktop/Scout_robot/capstone_slam/logs/boot/vlm.log | tail -3"
