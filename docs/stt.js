@@ -30,7 +30,7 @@ STT.engines.web = {
 };
 
 STT.engines.vosk = {
-  name: 'Offline (Vosk, served by the robot)',
+  name: 'Offline (Vosk, on this computer)',
   ok: () => !!STT.voskAvailable,
   async start() {
     if (!window.Vosk) await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'vosk/vosk.js'; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
@@ -74,8 +74,7 @@ async function sttSetup() {
   const notes = [];
   if (!secure) {
     $('ptt').disabled = true;
-    const httpsUrl = `https://${location.hostname}:${(S.state.config || {}).https_port || 8443}/`;
-    $('pttHint').innerHTML = `Voice needs a secure page: open <a href="${httpsUrl}">${httpsUrl}</a> (accept the robot's certificate once). Typing works here.`;
+    $('pttHint').textContent = 'Voice needs a secure (https) page: open the operator site from its GitHub Pages address. Typing works here.';
   } else if (!sel.options.length) {
     $('ptt').disabled = true; $('pttHint').textContent = 'This browser has no speech engine. Use Chrome or Edge, or install the offline Vosk files on the robot.';
   }

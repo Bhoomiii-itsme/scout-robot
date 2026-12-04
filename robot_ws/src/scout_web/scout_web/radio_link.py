@@ -11,10 +11,10 @@ everything before the '*', two hex digits) so corrupted or foreign packets are d
 Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRED, ...), never commands.
 
   robot -> operator
-    S <seq> L<0|1> G<L|F|S|?> F<O|S|?> M<A|H|?> E<-|W|Y|N> N<ip,ip|-> P<x>,<y>,<yaw_deg> V<v>
-                      status (every status_period_s, and at once when lock/safety/explore/network changes)
+    S <seq> L<0|1> G<L|F|S|?> F<O|S|?> M<A|H|?> E<-|W|Y|N> B<0|1> P<x>,<y>,<yaw_deg> V<v>
+                      status (every status_period_s, and at once when lock/safety/explore changes)
                       E = explore question: - not ready yet, W waiting for the operator, Y approved, N not yet
-                      N = robot IPv4 addresses where the map/depth test server (web_console) answers; - = none
+                      (no map or network details: the map lives only on the separate map console, 4 Dec 2026)
     P <text>          question for the operator (boot: "Scout is ready. Start exploring the area now?")
     C <caption>       new VLM caption           R <reply>      query_node reply (/user_response)
     A <I|W|C> <text>  alert                     K <ok|no> <reason>   command acknowledged / refused
@@ -65,12 +65,9 @@ from std_msgs.msg import Bool, Empty, String
 from std_srvs.srv import Empty as EmptySrv
 
 from scout_web.command_filter import MotionGuard, clean_text
-import fcntl
 import re
 import glob
 import os
-import socket
-import struct
 
 from scout_web.radio_proto import frame, rylr_parse, rylr_send, split_text, unframe
 
@@ -116,7 +113,6 @@ class RadioLink(Node):
         p('explore_require_vlm', True, ro)     # "ready" also needs the VLM node (/vlm/caption publisher)
         p('explore_repeat_s', 30.0, ro)        # repeat the question while unanswered
         p('explore_reask_s', 0.0, ro)          # after "not yet": ask again after this long (0 = only on request)
-        p('web_port', 8080, ro)                # web_console port probed for the N (network) status token
         p('rtabmap_db', '/root/.ros/rtabmap.db', ro)   # copied before a map reset
         p('operator_timeout_s', 8.0, ro)       # release drops when the operator has been silent this long
         p('master_lock_file', '/workspace/debug/state/master_lock', ro)   # 'on' / 'off'; missing = on
@@ -133,7 +129,6 @@ class RadioLink(Node):
         self.explore = '-' if g('explore_prompt') else 'N'
         self.explore_t = 0.0                  # last time the question was sent / answered
         self.ready_logged = False
-        self.net = '-'
 
         self.create_subscription(String, '/vlm/caption',      # the frame stamp is for the robot's nodes only
                                  lambda m: self.send_text('C', re.sub(r'; stamp=[\d.]+', '', m.data)), 10)
@@ -164,8 +159,6 @@ class RadioLink(Node):
         self._set_explore(self.explore, log=False)
         self.create_timer(float(g('status_period_s')), self.send_status)
         self.create_timer(2.0, self.explore_tick)
-        self.create_timer(10.0, self.net_tick)
-        self.net_tick()
 
         self.ser = None
         self.not_radio = {}                  # port -> skip until (monotonic): answered, but not as the radio
@@ -351,38 +344,10 @@ class RadioLink(Node):
                                 'left / right.') + ' STOP or "stop" puts the brakes on.')
         self.send_status()
 
-    @staticmethod
-    def _ipv4_addrs():
-        out = []
-        for ifn in sorted(os.listdir('/sys/class/net')):
-            if ifn == 'lo' or ifn.startswith(('docker', 'br-', 'veth', 'dummy', 'virbr')):
-                continue
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                    raw = fcntl.ioctl(s.fileno(), 0x8915, struct.pack('256s', ifn[:15].encode()))  # SIOCGIFADDR
-                out.append(socket.inet_ntoa(raw[20:24]))
-            except OSError:
-                pass                                # interface without IPv4
-        return out
-
-    def net_tick(self):
-        net = '-'
-        try:
-            with socket.create_connection(('127.0.0.1', int(self.g('web_port'))), timeout=0.3):
-                pass
-            net = ','.join(self._ipv4_addrs()[:4]) or '-'
-        except OSError:
-            pass                                    # map server not running
-        if net != self.net:
-            self.net = net
-            self.get_logger().info(f'map/depth server reachable at: {net}')
-            self.last_key = None
-            self._maybe_status()
-
     def _maybe_status(self):
         if not hasattr(self, 'seq'):
             return
-        key = (self._locked(), self.master, self.gate, self.safety[:4], self.explore, self.net)
+        key = (self._locked(), self.master, self.gate, self.safety[:4], self.explore)
         if key != self.last_key:
             self.last_key = key
             self.send_status()
@@ -395,7 +360,7 @@ class RadioLink(Node):
         if self.pose:
             x, y, yaw, v = self.pose
             pos = f' P{x:.2f},{y:.2f},{yaw:.0f} V{v:.2f}'
-        self.send(f'S {self.seq} L{1 if self._locked() else 0} G{g} F{f} M{self.mode} E{self.explore} B{1 if self.master else 0} N{self.net}{pos}',
+        self.send(f'S {self.seq} L{1 if self._locked() else 0} G{g} F{f} M{self.mode} E{self.explore} B{1 if self.master else 0}{pos}',
                   front=True)
 
     # ---------------------------------------------------------- operator input

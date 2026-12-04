@@ -34,7 +34,6 @@ function parseStatus(body) {
     else if (k === 'M') out.mode = { A: 'AUTONOMOUS', H: 'HUMAN MONITORING' }[v] || 'UNKNOWN';
     else if (k === 'E') out.explore = { '-': 'NOT_READY', W: 'WAITING', Y: 'APPROVED', N: 'NOT_YET' }[v] || 'UNKNOWN';
     else if (k === 'B') out.master = v === '1';
-    else if (k === 'N') out.net = (v === '-' || !v) ? [] : v.split(',').filter((a) => /^[\d.]+$/.test(a));
     else if (k === 'P') { const p = v.split(',').map(Number); if (p.length === 3 && p.every(Number.isFinite)) out.pose = p; }
     else if (k === 'V') out.v = Number(v);
   }
@@ -270,7 +269,7 @@ function renderStatus() {
   $('modeAuto').setAttribute('aria-pressed', String(s.mode === 'AUTONOMOUS'));
   $('modeAuto').title = s.master ? 'Master lock ON: switches mode, but the motors stay locked'
     : 'Scout picks its own goals (also releases the brakes; STOP locks them)';
-  renderExplore(); netFromStatus();
+  renderExplore();
   const p = s.pose;
   $('kv').innerHTML = [
     ['Pose', p ? `x ${p[0].toFixed(2)} m, y ${p[1].toFixed(2)} m, ${p[2].toFixed(0)}° <span class="muted">(odom)</span>` : '<span class="muted">unknown</span>'],
@@ -283,7 +282,6 @@ function renderStatus() {
     ['Exploring', pill(s.explore === 'APPROVED' ? (s.locked ? 'warn' : 'ok') : 'off',
       { APPROVED: s.locked ? 'approved (motors locked on the robot)' : 'approved, motors released', WAITING: 'waiting for your answer',
         NOT_YET: 'not yet', NOT_READY: 'robot starting up' }[s.explore] || '?')],
-    ['Map server', s.net && s.net.length ? esc(s.net.join(', ')) : '<span class="muted">none (no network)</span>'],
   ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 }
 function renderLink() {
@@ -352,59 +350,6 @@ function renderExplore() {
     : '"Start" releases the motors so Scout can drive (only if the robot is armed). STOP, or saying "stop", locks them again.';
 }
 
-/* ------------------------------------------------------------ map + depth view (testing, needs a network to the robot)
-   The robot reports where its map server answers (status token N). This page only shows the view when it can
-   actually load from there; on a radio-only link (no Wi-Fi) the card stays hidden. */
-const V = { base: null, probing: false, lastProbe: 0 };
-function viewCandidates() {
-  const out = [], net = (S.status && S.status.net) || [];
-  for (const ip of net) out.push(`https://${ip}:8443`, `http://${ip}:8080`);
-  if (!S.status || !R.port || net.length) {      // the configured URL too, unless the robot says it has no network
-    try { const u = new URL($('mapUrlIn').value); out.push(u.origin); } catch (e) { /* bad URL */ }
-  }
-  return [...new Set(out)];
-}
-async function localFetch(url, ms) {
-  const opts = { cache: 'no-store', mode: 'cors', signal: AbortSignal.timeout(ms || 2500) };
-  try { return await fetch(url, { ...opts, targetAddressSpace: 'local' }); }   // Chrome Local Network Access
-  catch (e) { if (e.name === 'TypeError' && /enum|targetAddressSpace|AddressSpace/i.test(e.message)) return fetch(url, opts); throw e; }
-}
-async function viewProbe(force) {
-  if (V.probing || (!force && Date.now() - V.lastProbe < 15000)) return;
-  V.probing = true; V.lastProbe = Date.now();
-  try {
-    const cands = viewCandidates();
-    if (!cands.length) return viewOff(S.status && S.status.net && !S.status.net.length ? 'none' : '');
-    if (V.base && cands.includes(V.base)) return;                     // still fine (the refresh loop checks it)
-    for (const base of cands) {
-      try { const r = await localFetch(base + '/api/ping'); if (r.ok) return viewOn(base); } catch (e) { /* next */ }
-    }
-    viewOff('unreachable', cands);
-  } finally { V.probing = false; }
-}
-function viewOn(base) {
-  V.base = base;
-  $('viewCard').hidden = false; $('viewSrc').textContent = 'from ' + new URL(base).host;
-  $('mapLink').href = base + '/'; $('mapLink').hidden = false;
-  $('netInfo').textContent = '';
-  if (typeof WV !== 'undefined') WV.start(base);
-}
-function viewOff(why, cands) {
-  V.base = null; if (typeof WV !== 'undefined') WV.stop();
-  $('viewCard').hidden = true; $('mapLink').hidden = true;
-  let net = (S.status && S.status.net) || [];
-  if (!net.length && !S.status) { try { net = [new URL($('mapUrlIn').value).hostname]; } catch (e) { /* bad URL */ } }
-  $('netInfo').innerHTML = why === 'unreachable' && net.length
-    ? `The robot's map server is on ${esc(net.join(', '))}, but this browser can't reach it (another network, or its certificate not accepted yet: open <a href="https://${esc(net[0])}:8443/" target="_blank" rel="noopener">https://${esc(net[0])}:8443</a> once).`
-    : '';
-}
-function netFromStatus() {
-  const net = (S.status && S.status.net) || [];
-  if (S.status && R.port && !net.length) { if (V.base || !$('viewCard').hidden) viewOff('none'); return; }
-  if (V.base && !viewCandidates().includes(V.base)) viewOff('');
-  viewProbe(!V.base && Date.now() - V.lastProbe > 3000);
-}
-setInterval(() => viewProbe(false), 5000);
 setInterval(() => { if (R.port && R.writer && !R.queue.length) enqueue('H'); }, 3000);   // heartbeat: lost link = locked
 
 /* ------------------------------------------------------------ wiring */
@@ -435,12 +380,11 @@ $('cmdText').addEventListener('input', (e) => { if (e.isTrusted && e.inputType) 
 $('cmdForm').addEventListener('submit', (e) => { e.preventDefault(); sendCommand($('cmdText').value, !$('cmdText').dataset.voice); delete $('cmdText').dataset.voice; });
 document.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => sendCommand(b.dataset.cmd)));
 $('clearAlerts').addEventListener('click', () => { $('alerts').innerHTML = '<span class="muted">No alerts.</span>'; });
-for (const [id, key] of [['baudSel', 'baud'], ['modeSel', 'mode'], ['addrIn', 'addr'], ['pinIn', 'pin'], ['gapIn', 'gap'], ['mapUrlIn', 'mapUrl']]) {
+for (const [id, key] of [['baudSel', 'baud'], ['modeSel', 'mode'], ['addrIn', 'addr'], ['pinIn', 'pin'], ['gapIn', 'gap']]) {
   const el = $(id); const v = LS(key, null); if (v !== null) el.value = v;
-  el.addEventListener('change', () => { setLS(key, el.value); if (key === 'mapUrl') { V.base = null; viewProbe(true); } });
+  el.addEventListener('change', () => setLS(key, el.value));
 }
 { const h = document.createElement('input'); h.type = 'hidden'; h.id = 'autoSendWas'; document.body.appendChild(h); }
-viewProbe(true);
 if (!('serial' in navigator)) notice('To reach the robot, open this page in <b>Chrome or Edge</b> on a computer with the ESP32 radio plugged in (Web Serial). Other browsers can only view it.');
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 window.addEventListener('load', () => sttSetup());   // stt.js loads after this file

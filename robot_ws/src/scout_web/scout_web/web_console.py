@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Scout web console: a light HTTP(S) + Server-Sent-Events bridge between ROS 2 and a browser.
+"""Scout map console: a light HTTP(S) + Server-Sent-Events bridge between ROS 2 and a browser.
+
+Standalone since 4 Dec 2026: the map and depth views exist ONLY here. Open it on the robot's own network
+(http://<jetson-ip>:8080/ over USB/Wi-Fi, or through an SSH tunnel: ssh -L 8080:localhost:8080 nvidia@<jetson>
+then http://localhost:8080/). The operator site (GitHub Pages) shows only what travels over ESP-NOW and has
+no way to load anything from here: no CORS headers are sent, so other origins cannot read these URLs.
 
 Why not rosbridge: DDS is loopback-only, the CPU is near its limit, and this node needs only the
 Python standard library + rclpy + numpy + cv2 (already in the container). Nothing to download.
@@ -663,8 +668,6 @@ class WebConsole(Node):
 
 
 # ====================================================================== HTTP
-# Read-only URLs the operator site (another origin) may load with fetch(): ping, map and camera views.
-CORS_PATHS = ('/api/ping', '/api/state', '/map.png', '/map_color.png', '/image/depth.jpg', '/image/color.jpg')
 
 def make_handler(node: WebConsole, hub: Hub, static_dir: str):
     pin = str(node.g('access_pin') or '')
@@ -678,8 +681,6 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
 
         def _send(self, code: int, body: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
             self.send_response(code)
-            if self.command in ('GET', 'HEAD') and urlparse(self.path).path in CORS_PATHS:
-                self.send_header('Access-Control-Allow-Origin', '*')   # read-only views for the operator site
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
@@ -692,19 +693,6 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
         def _json(self, code: int, obj: Any) -> None:
             self._send(code, jdump(obj).encode(), 'application/json')
 
-        def do_OPTIONS(self):  # noqa: N802
-            # CORS / Local-Network-Access preflight from the operator site (GitHub Pages): read-only paths only
-            if urlparse(self.path).path not in CORS_PATHS:
-                return self._send(404, b'', 'text/plain')
-            self.send_response(204)
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.send_header('Access-Control-Allow-Methods', 'GET')
-            self.send_header('Access-Control-Allow-Private-Network', 'true')
-            self.send_header('Access-Control-Allow-Local-Network', 'true')
-            self.send_header('Access-Control-Max-Age', '600')
-            self.send_header('Content-Length', '0')
-            self.end_headers()
-
         def do_GET(self):  # noqa: N802
             path = urlparse(self.path).path
             if path == '/api/ping':
@@ -712,7 +700,7 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
             if path == '/events':
                 return self._events()
             if path == '/map.png':
-                hub.last_client_activity = time.monotonic()   # polled by the operator site: keep the map subscribed
+                hub.last_client_activity = time.monotonic()   # polled by the console page: keep the map subscribed
                 png = node.map_png()
                 return self._send(200, png, 'image/png') if png else self._send(204, b'', 'image/png')
             if path == '/map_color.png':
@@ -728,9 +716,9 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
                 jpg = hub.img_jpg[kind]
                 return self._send(200, jpg, 'image/jpeg') if jpg else self._send(204, b'', 'image/jpeg')
             if path == '/api/state':
-                hub.last_client_activity = time.monotonic()   # the operator site polls this instead of /events
+                hub.last_client_activity = time.monotonic()
                 return self._json(200, hub.snapshot())
-            if path in ('/', '/map', '/map.html'):   # /map = the same page in map-only mode (app.js)
+            if path in ('/', '/map', '/map.html'):   # /map kept for old bookmarks: same page
                 path = '/index.html'
             full = os.path.realpath(os.path.join(static_dir, path.lstrip('/')))
             if not full.startswith(os.path.realpath(static_dir) + os.sep) or not os.path.isfile(full):

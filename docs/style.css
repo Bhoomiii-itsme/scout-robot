@@ -193,9 +193,7 @@ dialog menu { padding: 0; margin: 10px 0 0; text-align: right; }
 .sw.none { display: inline-block; width: 12px; height: 12px; border-radius: 3px; background: #969696; }
 
 /* ---------- operator site (LoRa) */
-.opgrid { grid-template-areas: "radio radio" "views views" "talk vlm" "talk status" "alerts alerts"; grid-template-columns: minmax(0, 1.2fr) minmax(300px, 1fr); }
-.opgrid:has(#viewCard[hidden]) { grid-template-areas: "radio radio" "talk vlm" "talk status" "alerts alerts"; }
-.views { grid-area: views; }
+.opgrid { grid-template-areas: "radio radio" "talk vlm" "talk status" "alerts alerts"; grid-template-columns: minmax(0, 1.2fr) minmax(300px, 1fr); }
 .viewpair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .viewpair figure { margin: 0; } .viewpair figcaption { margin-top: 6px; font-size: .74rem; }
 .mapimg { background: #C4BA98; } .mapimg img { image-rendering: pixelated; }
@@ -214,7 +212,7 @@ dialog menu { padding: 0; margin: 10px 0 0; text-align: right; }
 .ghost.listening { background: var(--olive); color: var(--cream); }
 .lockline { margin: 0; color: var(--brick); }
 .radio { grid-area: radio; }
-@media (max-width: 900px) { .opgrid, .opgrid:has(#viewCard[hidden]) { grid-template-columns: 1fr; grid-template-areas: "radio" "views" "talk" "vlm" "status" "alerts"; } }
+@media (max-width: 900px) { .opgrid { grid-template-columns: 1fr; grid-template-areas: "radio" "talk" "vlm" "status" "alerts"; } }
 .radiorow { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 a.ghost { text-decoration: none; display: inline-block; }
 [hidden] { display: none !important; }
@@ -228,11 +226,7 @@ a.ghost { text-decoration: none; display: inline-block; }
 .heightbar i { background: linear-gradient(90deg, #4666DD 0%, #37A8FA 12.5%, #18DEC0 25%, #59FB73 37.5%, #AFFA37 50%, #EBD339 62.5%, #FE962B 75%, #EA4E0D 87.5%, #B71D02 100%) !important; }
 .heightbar[hidden] { display: none; }
 
-/* ---------- operator site: Wi-Fi map card, mode switch, reset */
-.views .viewpair { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); align-items: start; }
-@media (max-width: 900px) { .views .viewpair { grid-template-columns: 1fr; } }
-.mapwrap.small { height: min(72vh, 720px); min-height: 320px; }
-.views h3 { margin-top: 12px; }
+/* ---------- operator site: mode switch, reset map / clear memory */
 .modebar { display: flex; gap: 10px; align-items: center; margin: -2px 0 10px; flex-wrap: wrap; }
 .ghost.danger { color: var(--brick); border-color: #e7c3b8; }
 .ghost.danger:hover { background: var(--brick-lt); }

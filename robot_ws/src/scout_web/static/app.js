@@ -5,8 +5,9 @@ const S = { state: {}, pin: localStorage.getItem('scoutPin') || '', mapImg: null
   mapLoading: false, lastMapFetch: 0, trail: [], view: { s: 0, x: 0, y: 0 }, follow: true, fitted: false };
 
 // /map shows only the map; the console page (/) only links to it and never downloads map images (keeps it quick)
-const MAP_PAGE = /^\/map(\.html)?$/.test(location.pathname);
-if (MAP_PAGE) { document.body.classList.add('maponly'); document.title = 'Scout map'; }
+// Standalone map console (4 Dec 2026): the map and depth views live only here, on the robot's own network
+// (USB/Wi-Fi or an SSH tunnel). The operator site shows only what travels over ESP-NOW.
+const MAP_PAGE = true;
 
 const fmtT = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

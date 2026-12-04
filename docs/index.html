@@ -53,9 +53,7 @@
       <button class="primary" id="connectBtn">Connect radio</button>
       <button class="ghost" id="pingBtn" disabled>Ask status</button>
       <button class="primary" id="exploreBtn" hidden title="Tell Scout it may start exploring">Continue</button>
-      <a class="ghost" id="mapLink" target="_blank" rel="noopener" hidden>Full map view (testing) ↗</a>
     </div>
-    <p class="muted small" id="netInfo"></p>
     <p class="hint" id="radioHint">Status, the "Start exploring?" question and commands come over the ESP-NOW radio: press <b>Connect radio</b> (Chrome or Edge).</p>
     <details class="sttopts" id="radioOpts">
       <summary>Radio settings</summary>
@@ -64,7 +62,6 @@
       <label>LoRa robot address <input id="addrIn" size="4" value="1" inputmode="numeric"></label>
       <label>PIN <input id="pinIn" size="8" autocomplete="off"></label>
       <label>Gap between packets (s) <input id="gapIn" size="4" value="0.1"></label>
-      <label>Map server (also tried) <input id="mapUrlIn" size="28" value="http://192.168.55.1:8080/"></label>
     </details>
     <div class="log small" id="rawLog" hidden></div>
   </section>
@@ -113,51 +110,6 @@
     <div class="log" id="chat" aria-live="polite"></div>
   </section>
 
-  <section class="card views" id="viewCard" hidden>
-    <div class="cardhead"><h2>Map and depth <span class="tag">Wi-Fi</span></h2><span class="muted" id="viewSrc"></span></div>
-    <div class="viewpair">
-      <div>
-        <div class="cardhead">
-          <span class="muted" id="wMapInfo">waiting for the map</span>
-          <div class="tools">
-            <span class="seg">
-              <button class="ghost" data-wmapmode="plain" title="Free / wall / unknown only">Plain</button>
-              <button class="ghost" data-wmapmode="height" title="Obstacles coloured by height above the floor">Height</button>
-              <button class="ghost" data-wmapmode="photo" title="The camera's colours, seen from above">Photo</button>
-            </span>
-            <button class="ghost" id="wFollow" aria-pressed="false">Follow robot</button>
-            <button class="ghost" id="wFit">Fit</button>
-            <button class="ghost danger" id="resetMapBtn" title="Start a new, empty map (asks first)">Reset map</button>
-          </div>
-        </div>
-        <div class="mapwrap small"><canvas id="wMap"></canvas><div class="maphover" id="wHover"></div></div>
-        <div class="legend"><span><i class="sw free"></i>free</span><span><i class="sw occ"></i>wall</span><span><i class="sw maybe"></i>maybe</span><span><i class="sw unk"></i>unknown</span><span><i class="sw bot"></i>Scout</span><span><i class="sw trail"></i>path</span></div>
-        <div class="depthbar heightbar" id="wHeightBar"><span>floor</span><div class="scale"><i></i><div class="ticks" id="wHeightTicks"></div></div><span>high</span></div>
-        <div class="muted small" id="wMapColorInfo"></div>
-      </div>
-      <div>
-        <div class="cardhead">
-          <span class="muted" id="wDepthInfo"></span>
-          <div class="tools">
-            <button class="ghost" id="wDepthBtn" aria-pressed="true">Depth</button>
-            <button class="ghost" id="wColorBtn" aria-pressed="false">Colour</button>
-            <button class="ghost" id="wPalBtn">Olive colours</button>
-          </div>
-        </div>
-        <div class="imgwrap"><img id="viewDepth" alt="Depth camera"><span class="muted" id="viewDepthNone">waiting for images…</span></div>
-        <div class="depthbar" id="wDepthBar"><span>near</span><div class="scale"><i></i><div class="ticks" id="wDepthTicks"></div></div><span>far</span></div>
-        <div class="depthkey muted small"><i class="sw none"></i> grey = no reading</div>
-        <h3>Robot details</h3>
-        <dl class="kv" id="wKv"></dl>
-        <div class="fresh" id="wFresh"></div>
-        <div class="objects" id="wObjects"></div>
-        <div class="cardhead"><h3 id="wMemTitle">Memory: objects Scout has seen</h3>
-          <button class="ghost danger" id="clearMemBtn" title="Forget every remembered object (asks first)">Clear memory</button></div>
-        <ul class="memlist" id="wMemory"><li class="muted">nothing remembered yet</li></ul>
-      </div>
-    </div>
-  </section>
-
   <dialog id="resetDlg">
     <form method="dialog">
       <h2>Reset the map?</h2>
@@ -190,6 +142,12 @@
       </span>
     </div>
     <dl class="kv" id="kv"><dt>Status</dt><dd class="muted">no status received yet</dd></dl>
+    <div class="modebar">
+      <span class="muted">Robot memory</span>
+      <button class="ghost danger" id="resetMapBtn" title="Start a new, empty map on the robot (asks first). Sent over ESP-NOW.">Reset map</button>
+      <button class="ghost danger" id="clearMemBtn" title="Forget every remembered object (asks first). Sent over ESP-NOW.">Clear memory</button>
+    </div>
+    <p class="muted small">The map itself is not shown here: it is on the separate map console on the robot's network.</p>
   </section>
 
   <section class="card alerts">
@@ -199,7 +157,6 @@
 </main>
 
 <script src="operator.js"></script>
-<script src="wifiview.js"></script>
 <script src="stt.js"></script>
 </body>
 </html>

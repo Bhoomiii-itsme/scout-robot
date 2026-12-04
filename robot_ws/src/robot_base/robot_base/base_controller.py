@@ -61,6 +61,15 @@ class BaseController(Node):
         self.declare_parameter('odom_frame', 'odom')
         self.declare_parameter('base_frame', 'base_footprint')
         self.declare_parameter('cmd_vel_topic', 'cmd_vel')
+        # UART drain period. 0.02 s (50 Hz) matches the ESP32's ~45-50 encoder lines/s; the old 0.01 s
+        # poll woke the Python executor 100 times a second, mostly to find the buffer empty.
+        self.declare_parameter('serial_poll_s', 0.02)
+        # Wheel angles only animate the wheels (robot_state_publisher -> 4 transforms on /tf). At the encoder
+        # rate that was 16 of the 55 /tf messages a second, and every Python TF listener (8 nodes, ~15% of a
+        # core each) pays for every one. 1 Hz keeps the wheel frames in the tree; nothing navigates by them.
+        self.declare_parameter('joint_states_hz', 1.0)
+        self.joint_period = 1.0 / max(float(self.get_parameter('joint_states_hz').value), 0.01)
+        self.last_joint_pub = 0.0
         # SAFETY: read-only, so `ros2 param set` cannot unlock the wheels at runtime.
         self.declare_parameter(
             'motors_enabled', False,
@@ -116,7 +125,7 @@ class BaseController(Node):
         if self.require_release:
             self.create_subscription(Bool, self.get_parameter('release_topic').value, self.on_release, 10)
 
-        self.create_timer(0.01, self.read_serial)    # 100 Hz drain of the UART buffer
+        self.create_timer(float(self.get_parameter('serial_poll_s').value), self.read_serial)  # UART drain
         self.create_timer(0.1, self.resend_cmd)      # 10 Hz command refresh
         self.create_timer(2.0, self.try_connect)     # non-blocking (re)connect
         self.create_timer(1.0, self.publish_lock_state)
@@ -316,6 +325,10 @@ class BaseController(Node):
             t.transform.rotation = q
             self.tf_broadcaster.sendTransform(t)
 
+        mono = time.monotonic()
+        if mono - self.last_joint_pub < self.joint_period:
+            return
+        self.last_joint_pub = mono
         js = JointState()
         js.header.stamp = now
         left_angle = self.left_ticks_total / self.ticks_per_rev * 2.0 * math.pi
