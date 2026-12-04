@@ -144,6 +144,50 @@ def same_radius(label, base, width_m=None, other_width_m=None):
     return min(2.0, max(base, BIG_RADIUS.get(label.lower(), 0.0), 0.5 * w + 0.4))
 
 
+class Prof:
+    """Where the VLM node's CPU goes (5 Dec 2026). The worker marks the end of each stage; every `every_s` the
+    node logs, per stage, the worker thread's CPU and wall time, and the CPU of all OTHER threads (ROS callbacks
+    receiving the camera frames, the TF listener, PyTorch's helper threads) as process CPU - worker CPU."""
+
+    STAGES = ("grab", "decode", "yolo", "novelty", "caption")
+
+    def __init__(self, every_s: float):
+        self.every_s = every_s
+        self.reset()
+
+    def reset(self):
+        self.cpu = dict.fromkeys(self.STAGES, 0.0)
+        self.wall = dict.fromkeys(self.STAGES, 0.0)
+        self.n = dict.fromkeys(self.STAGES, 0)
+        self.t0, self.p0, self.w0 = time.monotonic(), time.process_time(), time.thread_time()
+        self.start()
+
+    def start(self):
+        self.lc, self.lw = time.thread_time(), time.monotonic()
+
+    def mark(self, stage: str):
+        c, w = time.thread_time(), time.monotonic()
+        self.cpu[stage] += c - self.lc
+        self.wall[stage] += w - self.lw
+        self.n[stage] += 1
+        self.lc, self.lw = c, w
+
+    def report(self):
+        """One log line, or None until every_s has passed."""
+        el = time.monotonic() - self.t0
+        if el < self.every_s:
+            return None
+        proc = time.process_time() - self.p0
+        work = time.thread_time() - self.w0
+        pc = lambda x: 100.0 * x / el
+        parts = ", ".join(f"{k} {pc(self.cpu[k]):.0f}% ({1000 * self.wall[k] / max(self.n[k], 1):.0f} ms x{self.n[k]})"
+                          for k in self.STAGES)
+        line = (f"profile {el:.0f}s: process {pc(proc):.0f}% of a core = worker {pc(work):.0f}% [{parts}]"
+                f" + other threads {pc(proc - work):.0f}% (frame callbacks, TF, torch threads)")
+        self.reset()
+        return line
+
+
 class KdVlmNode(Node):
     def __init__(self, a, models, load_s):
         super().__init__("scout_vlm_kd")
@@ -256,15 +300,27 @@ class KdVlmNode(Node):
     def loop(self):
         a = self.a
         last_cap = time.monotonic() - a.interval + a.first_after   # first fallback caption soon after start
+        prof = Prof(a.profile_s) if a.profile_s > 0 else None
         while not self.stopping.wait(a.detect_period):
+            if prof:
+                line = prof.report()
+                if line:
+                    self.get_logger().info(line)
+                prof.start()                       # the wait above is idle time, not a stage
             rgb, depth = self.grab()
+            if prof:
+                prof.mark("grab")                  # waiting for a fresh frame + unpacking the pair
             if rgb is None or rgb.encoding not in ("rgb8", "bgr8"):
                 continue
             try:
                 img = to_rgb(rgb)
+                if prof:
+                    prof.mark("decode")
                 t0 = time.perf_counter()
                 r = self.yolo.predict(img, conf=CONF, imgsz=IMGSZ, device=0, half=True, verbose=False)[0]
                 yolo_ms = 1000 * (time.perf_counter() - t0)
+                if prof:
+                    prof.mark("yolo")
                 now = time.monotonic()
                 names, dets = [], []          # dets: (label, index) above trigger_conf
                 if r.boxes is not None:
@@ -318,6 +374,8 @@ class KdVlmNode(Node):
                     why = "new:" + ",".join(new)
                 elif a.interval > 0 and now - last_cap >= a.interval:
                     why = "timer"
+                if prof:
+                    prof.mark("novelty")           # detections -> map places -> memory check
                 if why is None or now - last_cap < a.min_gap:
                     continue
                 self.asked.clear()
@@ -344,6 +402,8 @@ class KdVlmNode(Node):
                                              f"stamp={st.sec}.{st.nanosec:09d}"))
                 self.get_logger().info(
                     f"[{why}] yolo {yolo_ms:.0f} ms, vlm {vlm_ms:.0f} ms | {label} @ {d} m | {text}")
+                if prof:
+                    prof.mark("caption")           # box distance + SmolVLM + publish
             except Exception as exc:   # keep the node alive; one bad frame shouldn't stop captions
                 self.get_logger().error(f"inference failed: {exc}")
 
@@ -366,6 +426,8 @@ def main():
     # the object could not be placed in memory (4 Dec 2026)
     ap.add_argument("--depth_wait", type=float, default=1.5,
                     help="wait up to N s for depth once colour has arrived (default 1.5)")
+    ap.add_argument("--profile_s", type=float, default=60.0,
+                    help="log where the CPU goes every N s (0 = off; default 60)")
     ap.add_argument("--min_gap", type=float, default=3.0, help="never caption closer than N s (default 3)")
     ap.add_argument("--forget", type=float, default=120.0,
                     help="a class counts as new if unseen for N s (default 120)")
