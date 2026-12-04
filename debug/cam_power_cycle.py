@@ -7,6 +7,12 @@ The L515 sits on port 3 of a VIA USB 3.1 hub (2109:0822, USB 2 twin 2109:2822). 
 power switching, so ClearPortFeature(PORT_POWER) on that one port is the same as pulling the cable, and nothing
 else on the hub (the ESP-NOW radio is on port 2) is touched.
 
+RESULT OF THE FIRST REAL TEST (4 Dec 2026, 15:23): it does NOT work on this hub. The hub accepts the
+PORT_POWER requests but the L515 never left the bus (VBUS stays on; only the data link drops), and after the
+reconnect the camera was in exactly the cold-boot failure: colour ~11 Hz, depth 0 Hz, until a physical replug.
+So boot does not use it any more (CAM_POWER_CYCLE=false in scout_boot.sh). It would only help behind a hub that
+really switches VBUS (check: the script prints "camera dropped off the bus").
+
 Run as root where /dev/bus/usb is writable (the scout_auto container is privileged):
     python3 cam_power_cycle.py            # cycle, then wait for the camera to come back
     python3 cam_power_cycle.py --dry-run  # only show which hub ports would be switched

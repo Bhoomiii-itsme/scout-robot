@@ -15,8 +15,8 @@
 #   RADIO_ARGS=""                     (extra radio_link ros args)
 #   ARM_MOTORS=false                  true = arm the motors: they then move only after the operator's yes to
 #                                     "Start exploring" / "Continue"; STOP or a lost radio link locks them again
-#   CAM_POWER_CYCLE=true              power-cycle the L515's USB hub port before the stack starts
-#   CAM_WATCHDOG=true                 after the stack is up, check the camera streams; if dead, cam-fix once
+#   CAM_POWER_CYCLE=false             true = power-cycle the L515's USB hub port before the stack starts
+#   CAM_WATCHDOG=false                true = after the stack is up, check the camera streams; if dead, cam-fix once
 set -u
 [ -f /etc/default/scout-robot ] && . /etc/default/scout-robot
 HERE=$(cd "$(dirname "$0")/.." && pwd)                 # .../capstone_slam/debug
@@ -25,8 +25,8 @@ STAGE1_ARGS="$STAGE1_ARGS ${STAGE1_EXTRA:-}"   # one-off extra launch args, e.g.
 VLM_MODEL=${VLM_MODEL:-kd}
 RADIO_ARGS=${RADIO_ARGS:-}
 ARM_MOTORS=${ARM_MOTORS:-false}
-CAM_POWER_CYCLE=${CAM_POWER_CYCLE:-true}
-CAM_WATCHDOG=${CAM_WATCHDOG:-true}
+CAM_POWER_CYCLE=${CAM_POWER_CYCLE:-false}
+CAM_WATCHDOG=${CAM_WATCHDOG:-false}
 XML=cyclonedds_localhost.xml
 log() { echo "$(date '+%F %T') scout_boot: $*"; }
 ROSENV="source /opt/ros/humble/install/setup.bash; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI=file:///workspace/debug/$XML"
