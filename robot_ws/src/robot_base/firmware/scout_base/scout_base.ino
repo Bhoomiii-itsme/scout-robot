@@ -11,6 +11,7 @@
   Control: per-side feed-forward + PI speed loop (same law as esp32_tuning.ino), 50 Hz.
   Left speed = LR encoder only (LF encoder is dead). Right speed = mean(RF, RR).
   The LF motor gets the same PWM as LR. Motors stop 500 ms after the last valid command.
+  Stall guard: full PWM without motion for 1.5 s cuts the motors; they retry after 2 s (or when told to stop).
   USB serial (115200) prints a debug line at 5 Hz.
 
   CLIFF SENSORS (5 Dec 2026): two digital IR floor detectors at the front corners, pointing straight down
@@ -71,6 +72,7 @@ const float TICK_M   = PI * 0.083f / TICKS_PER_REV; // metres per tick
 const uint32_t LOOP_US   = 20000;                  // 50 Hz
 const uint32_t CMD_TIMEOUT_MS = 500;               // watchdog
 const uint32_t STALL_MS  = 1500;                   // full PWM with no motion for this long -> cut motors
+const uint32_t STALL_COOLDOWN_MS = 2000;           // after a cut, try again after this long (5 Dec 2026)
 
 // ---------------- encoders ----------------
 volatile long cLR = 0, cRF = 0, cRR = 0;
@@ -86,6 +88,7 @@ long prevLR = 0, prevRF = 0, prevRR = 0;
 int pwmL = 0, pwmR = 0;
 bool stalled = false;
 uint32_t stallSince = 0;
+uint32_t stalledAt = 0;
 Cliff cliffL{CLIFF_L}, cliffR{CLIFF_R};
 uint32_t bootMs = 0;
 
@@ -239,11 +242,20 @@ void loop() {
 
   // --- stall / runaway protection: full PWM but not moving ---
   bool pushing = (abs(pwmL) >= 250 && fabsf(L.meas) < 0.01f) || (abs(pwmR) >= 250 && fabsf(R.meas) < 0.01f);
-  if (pushing) { if (!stallSince) stallSince = millis(); if (millis() - stallSince > STALL_MS) stalled = true; }
-  else stallSince = 0;
+  if (pushing) {
+    if (!stallSince) stallSince = millis();
+    if (!stalled && millis() - stallSince > STALL_MS) { stalled = true; stalledAt = millis(); }
+  } else stallSince = 0;
   if (stalled) {
-    if (fabsf(tgtL) < MIN_TARGET_MPS && fabsf(tgtR) < MIN_TARGET_MPS) { stalled = false; stallSince = 0; }   // re-arm when commanded to stop
-    tl = tr = 0;
+    // Re-arm when commanded to stop, or (5 Dec 2026) after STALL_COOLDOWN_MS: before, a Jetson that kept sending
+    // the same small turn never re-armed it, and Scout sat still for minutes. A real jam cuts again after
+    // STALL_MS, so the motors see at most 1.5 s of full PWM in every 3.5 s.
+    if ((fabsf(tgtL) < MIN_TARGET_MPS && fabsf(tgtR) < MIN_TARGET_MPS) || millis() - stalledAt >= STALL_COOLDOWN_MS) {
+      stalled = false; stallSince = 0;
+      L.integ = R.integ = 0;                                   // start the retry from feed-forward, not full PWM
+    } else {
+      tl = tr = 0;
+    }
   }
 
   // --- speed loop ---
