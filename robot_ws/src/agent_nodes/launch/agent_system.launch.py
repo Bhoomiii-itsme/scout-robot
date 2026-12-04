@@ -1,6 +1,6 @@
 """Agent layer: decision_node, action_node, query_node, alert_node, goal_mux.
 
-    /semantic_descriptions (VLM) -> decision_node -> /agent_decisions -> action_node -> /agent/navigate_to_pose --\\
+    /vlm/caption -> semantic_bridge -> /semantic_descriptions -> decision_node -> /agent_decisions -> action_node -> /agent/navigate_to_pose --\\
     /user_query (operator)       -> query_node  -------------------------------------> /operator/navigate_to_pose -+-> goal_mux -> Nav2 /navigate_to_pose
     (later) explore_lite         ------------------------------------------------------> /explore/navigate_to_pose -/
     alert_node -> /alerts        (also reports /safety/status stops)
@@ -43,8 +43,13 @@ def generate_launch_description():
         Node(package="agent_nodes", executable="query_node", name="query_node",
              output="screen", parameters=[{"map_frame": map_frame, "base_frame": "base_link", "initial_mode": mode}],
              remappings=action_remap("navigate_to_pose", "/operator/navigate_to_pose")),
+        # report_disappearances off: the VLM publishes only on NEW objects (not every frame), so an object
+        # not captioned for 10 s has not really gone; "disappeared" would be a false alert every time.
         Node(package="agent_nodes", executable="alert_node", name="alert_node",
-             output="screen", parameters=[{"initial_mode": mode}]),
+             output="screen", parameters=[{"initial_mode": mode, "report_disappearances": False}]),
+        # Real VLM -> agents: /vlm/caption -> /semantic_descriptions, /trigger_detection -> /vlm/trigger.
+        Node(package="agent_nodes", executable="semantic_bridge", name="semantic_bridge",
+             output="screen", parameters=[{"map_frame": map_frame}]),
         # Frontier exploration: sends goals only while the operator approved exploring (/explore/approved).
         Node(package="agent_nodes", executable="frontier_explorer", name="frontier_explorer", output="screen",
              parameters=[{"goal_frame": map_frame, "base_frame": "base_link"}]),

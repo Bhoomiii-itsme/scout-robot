@@ -28,6 +28,7 @@ setup(
             "goal_mux = agent_nodes.goal_mux:main",
             "frontier_explorer = agent_nodes.frontier_explorer:main",
             "object_memory = agent_nodes.object_memory:main",
+            "semantic_bridge = agent_nodes.semantic_bridge:main",
         ],
     },
 )

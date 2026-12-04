@@ -18,6 +18,10 @@ Rules implemented:
   * late callbacks of an old goal (after a timeout / forced FAILED) are
     ignored by a goal sequence number and the old goal is cancelled
   * after SUCCEEDED -> publish /trigger_detection (re-scan after arrival)
+  * brakes rule (added 4 Dec 2026): an INVESTIGATE/REPLAN goal is sent only while the operator has
+    released the brakes for autonomy (latched /explore/approved True: "yes" / "continue" on the
+    website). Without it the goal is answered CANCELED (no replan, the object stays a candidate),
+    and when the approval drops (STOP, "not yet", lost link) the active agent goal is cancelled.
   * ALERT decisions are forwarded to the operator by alert_node (which owns
     /alerts); this node only cancels / re-scans for them.
 ADAPT: custom_msgs field names are marked below.
@@ -32,6 +36,7 @@ from action_msgs.msg import GoalStatus
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformListener
 
@@ -61,6 +66,8 @@ class ActionNode(Node):
         self.declare_parameter("verify_alerts", False)  # rescan on CRITICAL alert
         self.declare_parameter("map_frame", "map")
         self.declare_parameter("base_frame", "base_link")
+        # Autonomy drives only after the operator's yes / continue (latched /explore/approved).
+        self.declare_parameter("require_release", True)
 
         self._map_frame = self.get_parameter("map_frame").value
         self._base_frame = self.get_parameter("base_frame").value
@@ -69,6 +76,8 @@ class ActionNode(Node):
         self._verify_alerts = bool(self.get_parameter("verify_alerts").value)
         initial = _parse_mode(self.get_parameter("initial_mode").value)
         self._autonomous = bool(initial)
+        self._require_release = bool(self.get_parameter("require_release").value)
+        self._released = not self._require_release
 
         # Navigation state (all touched only from executor callbacks).
         self._nav_active = False  # goal sent (even if not yet accepted)
@@ -86,6 +95,10 @@ class ActionNode(Node):
         self._trigger_pub = self.create_publisher(Bool, "/trigger_detection", 10)
         self.create_subscription(AgentDecisionMsg, "/agent_decisions", self._on_decision, 10)
         self.create_subscription(String, "/agent_mode", self._on_mode, 10)
+        if self._require_release:
+            latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.create_subscription(Bool, "/explore/approved", self._on_release, latched)
         self.create_timer(1.0, self._watchdog)
 
         self.get_logger().info(f"action_node ready, autonomous={self._autonomous}")
@@ -103,6 +116,14 @@ class ActionNode(Node):
             self.get_logger().info(f"mode -> {'AUTONOMOUS' if autonomous else 'HUMAN'}")
         if not autonomous:
             self._cancel_active("operator override")
+
+    def _on_release(self, msg) -> None:
+        released = bool(msg.data)
+        if released != self._released:
+            self.get_logger().info(f"brakes {'released' if released else 'on'} for autonomy")
+        self._released = released
+        if not released:
+            self._cancel_active("operator stopped autonomy (brakes on)")
 
     def _on_decision(self, msg) -> None:
         dtype = str(msg.decision_type).upper()
@@ -123,6 +144,11 @@ class ActionNode(Node):
             self.get_logger().info(f"{dtype} ignored: human monitoring mode")
             # The engine believes a goal is running; tell it none was sent.
             self._publish_result("CANCELED", False)
+            return
+        if not self._released:
+            self.get_logger().info(f"{dtype} not sent: the operator has not released the brakes",
+                                   throttle_duration_sec=10.0)
+            self._publish_result("CANCELED", False)  # not a failure: no replan, object stays a candidate
             return
         if self._nav_active:
             self.get_logger().info(f"{dtype} ignored: navigation already in progress")

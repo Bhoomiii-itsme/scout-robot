@@ -63,6 +63,7 @@ class Msg:
 
 _mod("rclpy"); _mod("rclpy.node", Node=FakeNodeBase); _mod("rclpy.action", ActionClient=FakeClient)
 _mod("rclpy.time", Time=lambda: None)
+_mod("rclpy.qos", DurabilityPolicy=NS(TRANSIENT_LOCAL=1), QoSProfile=lambda **k: None, ReliabilityPolicy=NS(RELIABLE=1))
 _mod("action_msgs"); _mod("action_msgs.msg", GoalStatus=NS(STATUS_SUCCEEDED=4, STATUS_CANCELED=5, STATUS_ABORTED=6))
 _mod("nav2_msgs"); _mod("nav2_msgs.action", NavigateToPose=NS(Goal=Msg))
 _mod("std_msgs"); _mod("std_msgs.msg", Bool=lambda data=False: NS(data=data), String=lambda data="": NS(data=data))
@@ -80,7 +81,7 @@ an.robot_pose_from_tf = lambda *a, **k: None  # no TF in the stub
 
 def make(auto=True):
     Pub.log.clear(); FakeClient.sent.clear(); FakeClient.ready = True; Clock.t = 0.0
-    n = an.ActionNode(); n._autonomous = auto; return n
+    n = an.ActionNode(); n._autonomous = auto; n._released = True; return n
 
 
 def decision(t="INVESTIGATE", cancel=False, frame="map", level="INFO"):
@@ -156,3 +157,16 @@ def test_new_goal_after_finish_gets_its_own_result():
     assert results() == ["FAILED"]
     n._on_decision(decision()); accept(n, 1).rf.resolve(NS(status=4))
     assert results() == ["FAILED", "SUCCEEDED"]
+
+
+def test_brakes_on_goal_answered_canceled_not_sent():
+    n = make(); n._released = False; n._on_decision(decision())
+    assert results() == ["CANCELED"] and not FakeClient.sent
+
+
+def test_brakes_dropping_cancels_active_goal():
+    n = make(); n._on_decision(decision()); h = accept(n)
+    n._on_release(NS(data=False))
+    assert h.cancelled == 1
+    h.rf.resolve(NS(status=5))
+    assert results() == ["CANCELED"]

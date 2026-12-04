@@ -15,6 +15,11 @@ times out is blacklisted (blacklist_radius_m) so the robot does not try the same
 When no frontier is left it keeps ROAMING: a random free spot roam_min_m..roam_max_m away, clear of walls
 and away from recent goals, so Scout keeps moving (Nav2 avoids obstacles) until stopped. The decision
 engine's goals (goal_mux priority 2) override these (priority 1).
+
+Hazards (added 4 Dec 2026): a CRITICAL alert from the decision engine (/agent_decisions) cancels the
+explore goal and pauses exploring for hazard_pause_s; every hazard with a known place (CRITICAL or
+WARNING) becomes a keep-out circle (hazard_keepout_m) that frontier and roam goals avoid until the map
+or the memory is reset.
 """
 from __future__ import annotations
 
@@ -36,6 +41,10 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from std_msgs.msg import Bool, Empty, String
+try:
+    from custom_msgs.msg import AgentDecision as AgentDecisionMsg
+except ImportError:  # pragma: no cover
+    AgentDecisionMsg = None
 from tf2_ros import Buffer, TransformException, TransformListener
 
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -102,6 +111,8 @@ class FrontierExplorer(Node):
         p("require_autonomous", True)      # drive only in AUTONOMOUS_AGENT mode (human mode: no self-driving)
         p("roam", True)                    # no frontier left: keep moving to random free spots
         p("roam_min_m", 0.8)
+        p("hazard_pause_s", 15.0)          # CRITICAL alert: stop exploring this long
+        p("hazard_keepout_m", 1.5)         # no explore/roam goal this close to a remembered hazard
         p("roam_max_m", 3.0)          # ... in a map with at least this many known cells (fresh map: wait)
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
@@ -134,6 +145,11 @@ class FrontierExplorer(Node):
         self.create_subscription(Bool, "/explore/approved", self.on_approved, LATCHED)
         self.create_subscription(String, "/agent_mode", self.on_mode, 10)
         self.create_subscription(Empty, "/map_reset", self.on_map_reset, 10)
+        self.hazards: List[Tuple[float, float]] = []   # map frame
+        self.paused_until = 0.0
+        if AgentDecisionMsg is not None:
+            self.create_subscription(AgentDecisionMsg, "/agent_decisions", self.on_decision, 10)
+        self.create_subscription(Empty, "/memory/clear", lambda _m: self.hazards.clear(), 10)
         self.create_timer(float(g("period_s")), self.tick)
         self.set_state("idle: waiting for the operator")
         self.get_logger().info("frontier_explorer ready (runs only while /explore/approved is True)")
@@ -149,10 +165,45 @@ class FrontierExplorer(Node):
         self.cancel()
         self.map, self.map_t = None, 0.0
         self.blacklist.clear()
+        self.hazards.clear()
         self.finished_told = self.empty_told = False
         self.nogoal_since = None
         if self.approved:
             self.set_state("exploring (new map)")
+
+    def on_decision(self, msg) -> None:
+        if str(msg.decision_type).upper() != "ALERT" or str(msg.reason).startswith("gave up"):
+            return
+        tp = msg.target_pose
+        if tp.header.frame_id:      # hazard location: remember it in the /map frame
+            src, dst = tp.header.frame_id, (self.map.header.frame_id if self.map else None) or self.g("map_frame")
+            xy = (tp.pose.position.x, tp.pose.position.y)
+            if src != dst:
+                try:
+                    t = self.tf.lookup_transform(dst, src, Time())
+                    q = t.transform.rotation
+                    yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                    c, s = math.cos(yaw), math.sin(yaw)
+                    xy = (t.transform.translation.x + c * xy[0] - s * xy[1],
+                          t.transform.translation.y + s * xy[0] + c * xy[1])
+                except TransformException:
+                    xy = None
+            if xy is not None and not self.near_hazard(*xy, radius=0.3):
+                self.hazards.append(xy)
+                self.get_logger().warn(f"hazard remembered at ({xy[0]:.2f}, {xy[1]:.2f}): explore goals keep away")
+        if str(msg.alert_level).upper() == "CRITICAL":
+            self.paused_until = time.monotonic() + float(self.g("hazard_pause_s"))
+            with self.lock:
+                active = self.goal_handle is not None
+            if active:
+                self.get_logger().warn(f"CRITICAL alert ({msg.reason}): cancelling the explore goal")
+                self.cancel()
+            if self.approved:
+                self.set_state(f"paused {float(self.g('hazard_pause_s')):.0f} s: hazard ({msg.reason})")
+
+    def near_hazard(self, x: float, y: float, radius: Optional[float] = None) -> bool:
+        r = float(self.g("hazard_keepout_m")) if radius is None else radius
+        return any(math.hypot(x - hx, y - hy) < r for hx, hy in self.hazards)
 
     def refresh_map(self) -> None:
         if time.monotonic() - self.map_t < 10.0 or self.map_call is not None or not self.map_cli.service_is_ready():
@@ -251,6 +302,8 @@ class FrontierExplorer(Node):
                 continue
             if any(math.hypot(x - bx, y - by) < float(self.g("blacklist_radius_m")) for bx, by in self.blacklist):
                 continue
+            if self.near_hazard(x, y):
+                continue
             score = len(cl) / (1.0 + d)
             if score > best_score:
                 best, best_score = (x, y), score
@@ -277,6 +330,8 @@ class FrontierExplorer(Node):
             x, y = float(xs[k]), float(ys[k])
             if any(math.hypot(x - ax, y - ay) < float(self.g("blacklist_radius_m")) for ax, ay in avoid):
                 continue
+            if self.near_hazard(x, y):
+                continue
             if clear_of_walls(grid, int(rows[k]), int(cols[k]), clear):
                 return x, y
         return None
@@ -286,6 +341,8 @@ class FrontierExplorer(Node):
         if self.approved:
             self.refresh_map()
         if not self.approved or self.busy:
+            return
+        if time.monotonic() < self.paused_until:
             return
         with self.lock:
             active = self.goal_handle is not None

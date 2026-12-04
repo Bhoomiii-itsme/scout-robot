@@ -19,10 +19,16 @@ Mode re-publish: once the operator has chosen a mode, it is re-published every
 `mode_republish_s` seconds (/agent_mode is a volatile topic, so a node that
 started or restarted later would otherwise stay in its default mode and the
 decision engine could wait for a goal the action node never received).
+
+Long-term memory (added 4 Dec 2026): object_memory's latched /memory/objects (every object the VLM
+saw, with its place, kept until "Clear memory") is used for "go to the <thing>" when this node's own
+short memory does not have it, and for "what have you observed?" (counts of everything remembered
+plus the latest 5).
 """
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -32,6 +38,8 @@ import rclpy
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from std_msgs.msg import Bool, Empty, String
 from tf2_ros import Buffer, TransformListener
 
@@ -132,6 +140,7 @@ class QueryNode(Node):
         # last mode the OPERATOR chose; starts at the launch's initial mode so /agent_mode is known from boot
         self._mode: Optional[str] = str(self.get_parameter("initial_mode").value) or None
         self._recent_alerts: Deque[str] = deque(maxlen=3)
+        self._long_memory: list = []  # object_memory's list (dicts with label, frame, x, y, last_seen, caption)
 
         # Operator goal state.
         self._goal_seq = 0
@@ -150,6 +159,9 @@ class QueryNode(Node):
         self.create_subscription(Empty, "/memory/clear", lambda _m: self._clear_memory(), 10)
         self.create_subscription(SemanticSceneMsg, "/semantic_descriptions", self._on_scene, 10)
         self.create_subscription(AgentDecisionMsg, "/agent_decisions", self._on_decision, 10)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(String, "/memory/objects", self._on_long_memory, latched)
         if republish_s > 0.0:
             self.create_timer(republish_s, self._republish_mode)
 
@@ -199,7 +211,35 @@ class QueryNode(Node):
             extra = f" {scene.scene_summary}" if scene.scene_summary else ""
             self._reply(f"I see: {seen}.{extra}")
 
+    def _on_long_memory(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        if isinstance(data, list):
+            self._long_memory = [o for o in data if isinstance(o, dict) and o.get("label")]
+
+    def _find_long(self, label: str) -> Optional[_Seen]:
+        """Latest remembered object of that class, moved into this node's map_frame (None if impossible)."""
+        label = (label or "").lower().strip()
+        matches = [o for o in self._long_memory if o["label"] == label] or [
+            o for o in self._long_memory if label and (label in o["label"] or o["label"] in label)]
+        for o in sorted(matches, key=lambda o: o.get("last_seen", 0), reverse=True):
+            frame = o.get("frame") or self._map_frame
+            x, y = float(o.get("x", 0.0)), float(o.get("y", 0.0))
+            if frame != self._map_frame:
+                try:
+                    t = self._tf_buffer.lookup_transform(self._map_frame, frame, Time())
+                except Exception:  # noqa: BLE001
+                    continue
+                q, tr = t.transform.rotation, t.transform.translation
+                yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+                x, y = tr.x + math.cos(yaw) * x - math.sin(yaw) * y, tr.y + math.sin(yaw) * x + math.cos(yaw) * y
+            return _Seen(o["label"], (x, y, 0.0), str(o.get("caption", "")), float(o.get("last_seen", 0.0)))
+        return None
+
     def _clear_memory(self) -> None:
+        self._long_memory = []
         self._memory = ObjectMemory()
         self._recent_alerts.clear()
         self.get_logger().warn("object memory and alerts cleared by the operator")
@@ -212,7 +252,15 @@ class QueryNode(Node):
             self._recent_alerts.append(line)
 
     def _status_text(self) -> str:
-        text = self._memory.summary()
+        if self._long_memory:
+            counts = Counter(o["label"] for o in self._long_memory)
+            parts = [f"{n} {lbl}{'s' if n > 1 else ''}" for lbl, n in counts.most_common()]
+            latest = sorted(self._long_memory, key=lambda o: o.get("last_seen", 0))[-5:][::-1]
+            text = (f"I remember {len(self._long_memory)} object(s): " + ", ".join(parts) + ". Latest: "
+                    + "; ".join(f"{o['label']} at ({float(o.get('x', 0)):.1f}, {float(o.get('y', 0)):.1f})"
+                                for o in latest) + ".")
+        else:
+            text = self._memory.summary()
         if self._recent_alerts:
             text += " Recent alerts: " + "; ".join(self._recent_alerts) + "."
         else:
@@ -255,7 +303,7 @@ class QueryNode(Node):
             goal = Pose2D(x, y, math.atan2(y - pose.y, x - pose.x))
             name = f"({x:.1f}, {y:.1f})"
         else:
-            seen = self._memory.find(intent.target or "")
+            seen = self._memory.find(intent.target or "") or self._find_long(intent.target or "")
             if seen is None:
                 self._reply(f"I haven't seen a {intent.target} yet. Ask me 'what do you see?' to scan first.")
                 return
