@@ -44,9 +44,12 @@ if gyr:
     g = np.array(gyr); print('gyro mean (optical x,y,z) deg/s', np.round(np.degrees(g.mean(0)), 3), ' std', np.round(np.degrees(g.std(0)), 3))
 if acc:
     a = np.array(acc).mean(0)   # optical frame: x right, y down, z forward; gravity reaction along -y when level
-    pitch = math.degrees(math.atan2(a[2], a[1]))   # + = camera nose down (accel has +z component)
-    roll = math.degrees(math.atan2(-a[0], a[1]))
-    print(f'accel mean {np.round(a,3)} |g|={np.linalg.norm(a):.2f}  -> camera pitch {pitch:+.2f} deg (+ = nose down), roll {roll:+.2f} deg')
+    # the accelerometer measures the reaction to gravity = +g along UP. Level camera: up = -y (optical y is down).
+    # Nose tilted up by t: the forward axis z leans up, so up.z = sin(t) -> a_z = +g sin(t).
+    pitch_up = math.degrees(math.atan2(a[2], -a[1]))
+    roll = math.degrees(math.atan2(a[0], -a[1]))
+    print(f'accel mean {np.round(a,3)} |g|={np.linalg.norm(a):.2f}  -> camera pitch {pitch_up:+.2f} deg '
+          f'(sign: + = nose up), roll {roll:+.2f} deg')
 m = depth['m']
 if m is not None and 'k' in K:
     k = K['k']; fx, fy, cx, cy = k[0], k[4], k[2], k[5]
