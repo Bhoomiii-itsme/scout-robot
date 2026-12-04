@@ -91,6 +91,15 @@ async function readLoop(port) {
   if (R.port === port) { notice('The radio was disconnected.'); disconnectRadio(); }
 }
 async function rawWrite(text) { if (R.writer) await R.writer.write(new TextEncoder().encode(text)); }
+// Commands the robot acknowledges (K ...) are sent again if no K arrives: the ESP-NOW link drops packets
+// when the signal is weak. Q text is not repeated (a question would be asked twice).
+const RETRY = { body: null, tries: 0, t: 0 };
+function sendReliable(body, urgent) { RETRY.body = body; RETRY.tries = 1; RETRY.t = Date.now(); enqueue(body, urgent); }
+setInterval(() => {
+  if (!RETRY.body || !R.port || Date.now() - RETRY.t < 2500) return;
+  if (RETRY.tries >= 4) { addMsg('chat', 'blocked', `No answer from the robot to "${RETRY.body}" after 4 tries: the radio link is weak. Move closer or check the robot's ESP32.`); RETRY.body = null; return; }
+  RETRY.tries += 1; RETRY.t = Date.now(); enqueue(RETRY.body, true);
+}, 500);
 function enqueue(body, urgent) {
   const pin = $('pinIn').value.trim();
   const line = frame((pin ? pin + ' ' : '') + body);
@@ -194,7 +203,7 @@ function sendAction(body, label) {        // a button that sends a radio command
   if (!R.port) { notice('Connect the radio first: this travels over the ESP-NOW link.'); return false; }
   pendingMsg = addMsg('chat', 'me', label + ' · sending…');
   pendingMsg.dataset.text = label;
-  enqueue(body);
+  sendReliable(body);
   return true;
 }
 function sendStop() {
@@ -205,6 +214,7 @@ function sendStop() {
   stopRetry = setTimeout(() => enqueue('X', true), 2500);   // repeat once unless the robot acknowledged
 }
 function onAck(text) {
+  RETRY.body = null;
   const [ok, ...rest] = text.split(' '); const what = rest.join(' ');
   if (what === 'stop') { clearTimeout(stopRetry); addMsg('chat', 'bot', 'Stop received.'); return; }
   if (what === 'describe') return;
@@ -303,7 +313,7 @@ function askShow(text) {
 function askHide() { $('askCard').hidden = true; document.title = 'Scout operator'; askStopVoice(); }
 function answerExplore(yes) {
   if (!R.port) { notice('Connect the radio first: the answer travels over the radio link.'); return; }
-  enqueue('E ' + (yes ? 'Y' : 'N'), true);
+  sendReliable('E ' + (yes ? 'Y' : 'N'), true);
   addMsg('chat', 'me', yes ? ((S.status || {}).explore === 'NOT_YET' ? 'Continue' : 'Start exploring') : 'Not yet');
   askHide();
 }

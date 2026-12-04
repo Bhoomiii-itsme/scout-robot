@@ -570,7 +570,13 @@ class RadioLink(Node):
             raw, _rssi = rylr_parse(raw)
             if raw is None:
                 return None
-        return unframe(raw)
+        body = unframe(raw)
+        if body is None and raw.strip():
+            self.get_logger().warn(f'radio: bad line dropped (checksum/format): {raw.strip()[:60]!r}',
+                                   throttle_duration_sec=5.0)
+        elif body is not None:
+            self.get_logger().info(f'radio rx: {body[:40]!r}', throttle_duration_sec=2.0)
+        return body
 
     def radio_loop(self):
         import serial  # pyserial
