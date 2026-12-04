@@ -22,13 +22,14 @@ from custom_msgs.msg import AgentDecision as AgentDecisionMsg
 from custom_msgs.msg import NavResult as NavResultMsg
 from custom_msgs.msg import SemanticScene as SemanticSceneMsg
 
+from . import tf_share
 from .decision_engine import AgentDecision, DecisionEngine, DecisionType, NavResult, Pose2D
 from .ros_utils import pose2d_to_stamped, robot_pose_from_tf, scene_from_msg, stamped_to_pose2d
 
 
 class DecisionNode(Node):
-    def __init__(self) -> None:
-        super().__init__("decision_node")
+    def __init__(self, **kw) -> None:
+        super().__init__("decision_node", **kw)
 
         self.declare_parameter("initial_mode", "HUMAN_MONITORING")
         self.declare_parameter("investigation_threshold", 60.0)
@@ -64,8 +65,7 @@ class DecisionNode(Node):
         except ValueError as exc:
             self.get_logger().warn(f"bad initial_mode, staying in HUMAN_MONITORING: {exc}")
 
-        self._tf_buffer = Buffer()
-        self._tf_listener = TransformListener(self._tf_buffer, self)
+        self._tf_buffer = tf_share.buffer(self)
 
         # One mutually-exclusive group: callbacks never run in parallel.
         group = MutuallyExclusiveCallbackGroup()

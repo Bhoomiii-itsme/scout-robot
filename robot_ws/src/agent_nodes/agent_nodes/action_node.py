@@ -43,6 +43,7 @@ from tf2_ros import Buffer, TransformListener
 from custom_msgs.msg import AgentDecision as AgentDecisionMsg
 from custom_msgs.msg import NavResult as NavResultMsg
 
+from . import tf_share
 from .ros_utils import pose2d_to_stamped, robot_pose_from_tf
 
 
@@ -57,8 +58,8 @@ def _parse_mode(text: str) -> Optional[bool]:
 
 
 class ActionNode(Node):
-    def __init__(self) -> None:
-        super().__init__("action_node")
+    def __init__(self, **kw) -> None:
+        super().__init__("action_node", **kw)
 
         self.declare_parameter("initial_mode", "HUMAN_MONITORING")
         self.declare_parameter("goal_timeout_s", 120.0)
@@ -87,8 +88,7 @@ class ActionNode(Node):
         self._timed_out = False
         self._goal_started_at = 0.0
 
-        self._tf_buffer = Buffer()
-        self._tf_listener = TransformListener(self._tf_buffer, self)
+        self._tf_buffer = tf_share.buffer(self)
         self._client = ActionClient(self, NavigateToPose, "navigate_to_pose")
 
         self._result_pub = self.create_publisher(NavResultMsg, "/nav_result", 10)

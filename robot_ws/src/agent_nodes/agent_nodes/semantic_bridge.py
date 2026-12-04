@@ -33,6 +33,8 @@ try:  # ROS imports are optional so the pure helpers below can be unit-tested wi
     from sensor_msgs.msg import CameraInfo
     from std_msgs.msg import Bool, Empty, String
     from tf2_ros import Buffer, TransformListener
+
+    from . import tf_share
 except ImportError:  # pragma: no cover
     rclpy = None
     Node = object
@@ -119,8 +121,8 @@ def _yaw(q) -> float:
 
 
 class SemanticBridge(Node):
-    def __init__(self) -> None:
-        super().__init__("semantic_bridge")
+    def __init__(self, **kw) -> None:
+        super().__init__("semantic_bridge", **kw)
         p = self.declare_parameter
         p("map_frame", "odom")          # the agent nodes' goal frame (same as agent_system.launch map_frame)
         p("camera_frame", "camera_link")
@@ -133,8 +135,7 @@ class SemanticBridge(Node):
         self.SemanticObject, self.SemanticScene = SemanticObject, SemanticScene
         self.ids = IdTable(float(g("merge_radius_m")))
         self.K: Optional[Tuple[float, float]] = None
-        self.tf = Buffer()
-        TransformListener(self.tf, self)
+        self.tf = tf_share.buffer(self)
         self.scene_pub = self.create_publisher(SemanticScene, "/semantic_descriptions", 10)
         self.vlm_trigger_pub = self.create_publisher(Empty, "/vlm/trigger", 10)
         self.create_subscription(String, str(g("caption_topic")), self.on_caption, 10)

@@ -29,6 +29,8 @@ from sensor_msgs.msg import CameraInfo
 from std_msgs.msg import Empty, String
 from tf2_ros import Buffer, TransformListener
 
+from . import tf_share
+
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 CAP_RE = re.compile(r"caption=(?P<text>.*?); object=(?P<obj>.*?); distance_m=(?P<d>[^;]*)")
 BOX_RE = re.compile(r"^(?P<label>.+?) box \((?P<x1>-?\d+),(?P<y1>-?\d+),(?P<x2>-?\d+),(?P<y2>-?\d+)\)$")
@@ -80,8 +82,8 @@ def yaw_of(q) -> float:
 
 
 class ObjectMemoryNode(Node):
-    def __init__(self) -> None:
-        super().__init__("object_memory")
+    def __init__(self, **kw) -> None:
+        super().__init__("object_memory", **kw)
         p = self.declare_parameter
         p("memory_file", "/workspace/debug/state/object_memory.json")
         p("map_frame", "map")
@@ -92,8 +94,7 @@ class ObjectMemoryNode(Node):
         self.g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.objects: List[Dict[str, Any]] = self.load()
         self.K: Optional[Tuple[float, float]] = None   # (fx, cx)
-        self.tf = Buffer()
-        TransformListener(self.tf, self)
+        self.tf = tf_share.buffer(self)
         self.pub = self.create_publisher(String, "/memory/objects", LATCHED)
         self.reply = self.create_publisher(String, "/user_response", 10)
         self.create_subscription(String, "/vlm/caption", self.on_caption, 10)

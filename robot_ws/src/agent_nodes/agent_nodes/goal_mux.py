@@ -54,8 +54,8 @@ class _Active:
 
 
 class GoalMux(Node):
-    def __init__(self) -> None:
-        super().__init__("goal_mux")
+    def __init__(self, **kw) -> None:
+        super().__init__("goal_mux", **kw)
         self.declare_parameter("nav2_action", "/navigate_to_pose")
         self.declare_parameter("server_wait_s", 5.0)
         self.declare_parameter("cancel_on_safety_stop", True)

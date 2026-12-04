@@ -55,8 +55,8 @@ def _is_autonomous(text: str) -> Optional[bool]:
 
 
 class AlertNode(Node):
-    def __init__(self) -> None:
-        super().__init__("alert_node")
+    def __init__(self, **kw) -> None:
+        super().__init__("alert_node", **kw)
 
         self.declare_parameter("initial_mode", "HUMAN_MONITORING")
         self.declare_parameter("autonomous_min_level", "WARNING")

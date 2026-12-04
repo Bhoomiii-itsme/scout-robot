@@ -53,6 +53,8 @@ except ImportError:  # pragma: no cover
     AgentDecisionMsg = None
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from . import tf_share
+
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
@@ -99,8 +101,8 @@ def clear_of_walls(grid: np.ndarray, r: int, c: int, cells: int) -> bool:
 
 
 class FrontierExplorer(Node):
-    def __init__(self) -> None:
-        super().__init__("frontier_explorer")
+    def __init__(self, **kw) -> None:
+        super().__init__("frontier_explorer", **kw)
         p = self.declare_parameter
         p("map_topic", "/map")
         p("map_frame", "map")              # frame of /map
@@ -124,6 +126,7 @@ class FrontierExplorer(Node):
         p("recover_speed", 0.12)
         p("recover_turn_speed", 0.7)
         p("recover_cooldown_s", 6.0)
+        p("sensor_stop_grace_s", 3.0)       # goal ended this soon after a camera/odom dropout: retry, no recovery
         p("recover_max", 4)                # this many recoveries in a row without progress -> pause and say so
         p("cmd_topic", "/cmd_vel_recovery")   # cmd_vel_gate extra input (back-up / turn, no Nav2 goal)
         p("hazard_pause_s", 15.0)          # CRITICAL alert: stop exploring this long
@@ -143,8 +146,7 @@ class FrontierExplorer(Node):
         self.empty_told = False
         self.nogoal_since = None
         self.lock = threading.Lock()
-        self.tf = Buffer()
-        TransformListener(self.tf, self)
+        self.tf = tf_share.buffer(self)
         self.client = ActionClient(self, NavigateToPose, "/explore/navigate_to_pose")
         self.reply = self.create_publisher(String, "/user_response", 10)
         self.state_pub = self.create_publisher(String, "/explore/status", LATCHED)
@@ -172,7 +174,8 @@ class FrontierExplorer(Node):
         self.rec_done_t = 0.0
         self.rec_count = 0
         self.cmd_pub = self.create_publisher(Twist, str(g("cmd_topic")), 10)
-        self.create_subscription(String, "/safety/status", lambda m: setattr(self, "safety", m.data), LATCHED)
+        self.sensor_stop_t = -1e9       # last time safety stopped for a sensor dropout (camera blind / no odom)
+        self.create_subscription(String, "/safety/status", self.on_safety, LATCHED)
         self.create_subscription(Odometry, "/odometry/filtered", self.on_odom, 10)
         self.create_timer(0.1, self.recover_tick)
         self.hazards: List[Tuple[float, float]] = []   # map frame
@@ -329,6 +332,14 @@ class FrontierExplorer(Node):
         side = "left" if left > right else "right" if right > left else random.choice(("left", "right"))
         self.get_logger().info(f"recovery: unexplored edge cells left {left}, right {right} -> turn {side}")
         return side
+
+    def on_safety(self, m: String) -> None:
+        self.safety = m.data
+        # A short camera / odometry dropout makes goal_mux cancel the goal (reported as ABORTED). That is not
+        # a wall: remember it so on_result neither blacklists the goal nor backs up + turns (4 Dec 2026: every
+        # ~1 s depth blip under load did exactly that, and Scout circled the same spot instead of going ahead).
+        if m.data.startswith("STOP") and not ("floor" in m.data or "obstacle" in m.data):
+            self.sensor_stop_t = time.monotonic()
 
     def start_recovery(self, why: str) -> None:
         now = time.monotonic()
@@ -581,7 +592,11 @@ class FrontierExplorer(Node):
         with self.lock:
             if self.goal_handle is h:
                 self.goal_handle = None
-        if status != GoalStatus.STATUS_SUCCEEDED and self.approved:
+        if status != GoalStatus.STATUS_SUCCEEDED and self.approved \
+                and time.monotonic() - self.sensor_stop_t < float(self.g("sensor_stop_grace_s")):
+            self.get_logger().info(f"explore goal interrupted by a sensor dropout ({self.safety[:60]}): "
+                                   "not a wall, will try it again")
+        elif status != GoalStatus.STATUS_SUCCEEDED and self.approved:
             self.blacklist.append(self.goal_xy_map)
             self.get_logger().info(f"explore goal ended with status {status}: blacklisted, picking another")
             if status == GoalStatus.STATUS_ABORTED:          # Nav2 gave up: wall / no way through

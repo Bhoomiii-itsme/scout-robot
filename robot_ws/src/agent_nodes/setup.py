@@ -29,6 +29,7 @@ setup(
             "frontier_explorer = agent_nodes.frontier_explorer:main",
             "object_memory = agent_nodes.object_memory:main",
             "semantic_bridge = agent_nodes.semantic_bridge:main",
+            "agent_system = agent_nodes.agent_system:main",
         ],
     },
 )

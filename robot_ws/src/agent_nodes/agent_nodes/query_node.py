@@ -47,6 +47,7 @@ from tf2_ros import Buffer, TransformListener
 from custom_msgs.msg import AgentDecision as AgentDecisionMsg
 from custom_msgs.msg import SemanticScene as SemanticSceneMsg
 
+from . import tf_share
 from .decision_engine import DecisionEngine, Pose2D, SemanticScene
 from .intent_parser import Intent, IntentParser
 from .ros_utils import pose2d_to_stamped, robot_pose_from_tf, scene_from_msg
@@ -119,8 +120,8 @@ class ObjectMemory:
 
 
 class QueryNode(Node):
-    def __init__(self, llm_parser: Optional[Callable[[str], Optional[Intent]]] = None) -> None:
-        super().__init__("query_node")
+    def __init__(self, llm_parser: Optional[Callable[[str], Optional[Intent]]] = None, **kw) -> None:
+        super().__init__("query_node", **kw)
 
         self.declare_parameter("standoff_m", 1.0)
         self.declare_parameter("map_frame", "map")
@@ -149,8 +150,7 @@ class QueryNode(Node):
         self._goal_handle = None
         self._cancel_requested = False
 
-        self._tf_buffer = Buffer()
-        self._tf_listener = TransformListener(self._tf_buffer, self)
+        self._tf_buffer = tf_share.buffer(self)
         self._client = ActionClient(self, NavigateToPose, "navigate_to_pose")
 
         self._mode_pub = self.create_publisher(String, "/agent_mode", 10)
