@@ -103,7 +103,8 @@ setInterval(() => {
 function enqueue(body, urgent) {
   const pin = $('pinIn').value.trim();
   const line = frame((pin ? pin + ' ' : '') + body);
-  if (urgent) R.queue.unshift(line); else R.queue.push(line);
+  const item = { line, t: Date.now(), body };
+  if (urgent) R.queue.unshift(item); else R.queue.push(item);
   if (R.queue.length > 10) R.queue.splice(10);
   pump();
 }
@@ -114,7 +115,10 @@ async function pump() {
       const gap = Math.max(0.05, Number($('gapIn').value) || 0.1) * 1000;
       const wait = R.lastTx + gap - Date.now();
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-      const line = R.queue.shift();
+      const { line, t, body } = R.queue.shift();
+      // never send a command late: one that sat in the queue more than 2 s is dropped (STOP and heartbeats too:
+      // STOP is repeated anyway, and a fresh heartbeat follows within 0.4 s)
+      if (Date.now() - t > 2000) { if (body !== 'H') addMsg('chat', 'blocked', `"${body}" was not sent (the radio was busy for over 2 s). Send it again if you still want it.`); continue; }
       if ($('modeSel').value === 'rylr') {
         const n = new TextEncoder().encode(line).length;
         await rawWrite(`AT+SEND=${Number($('addrIn').value) || 0},${n},${line}\r\n`);
@@ -214,7 +218,7 @@ function sendStop() {
   let n = 0;                                 // STOP matters most: repeat every 1.5 s (up to 5 times) until acknowledged
   stopRetry = setInterval(() => {
     if (++n > 5 || !R.port) { clearInterval(stopRetry); stopRetry = null;
-      if (n > 5) addMsg('chat', 'blocked', 'STOP not acknowledged by the robot: the radio link may be down. The robot locks itself when it hears nothing for 8 s.'); return; }
+      if (n > 5) addMsg('chat', 'blocked', 'STOP not acknowledged by the robot: the radio link may be down. The robot locks itself when it hears nothing for 1.5 s.'); return; }
     enqueue('X', true);
   }, 1500);
 }
@@ -356,7 +360,14 @@ function renderExplore() {
     : '"Start" releases the motors so Scout can drive (only if the robot is armed). STOP, or saying "stop", locks them again.';
 }
 
-setInterval(() => { if (R.port && R.writer && !R.queue.length) enqueue('H'); }, 3000);   // heartbeat: lost link = locked
+// heartbeat: the robot locks its motors when it hears nothing for 1.5 s, so a lost link stops Scout within ~1.6 s
+// The tick comes from a worker: Chrome slows timers of a background tab to 1/s (later 1/min), which would
+// lock Scout every time the operator switched tabs. Fallback: a normal timer.
+const beat = () => { if (R.port && R.writer && !R.queue.length) enqueue('H'); };
+try {
+  const w = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 400);'], { type: 'text/javascript' })));
+  w.onmessage = beat;
+} catch (e) { setInterval(beat, 400); }
 
 /* ------------------------------------------------------------ wiring */
 $('connectBtn').addEventListener('click', connectRadio);

@@ -40,12 +40,18 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
                never for speech; Q text that mentions the master lock is refused here too. The state is saved
                in master_lock_file and survives reboots; no file = ON.
 
-    H          operator heartbeat (the site sends it every few seconds while connected)
+    H          operator heartbeat (the site sends it every 0.4 s while connected)
+
+LATE COMMANDS ARE DROPPED: one thread only reads the radio (H and X are handled right there); every other
+command goes to a worker with the time it was read and is ignored if it waited more than max_cmd_age_s.
+Before (4 Dec 2026) a 2.7 GB map backup copied on the reading thread stopped all reading for ~55 s, and the
+site's retries then ran in one burst: two more map resets and a stale "yes, explore" that released the motors.
 
 EXPLORE + OPERATOR RELEASE: "yes" (E Y, also sent for "continue") sets /explore/approved and RELEASES
-motion: /motion/release True, re-published at 2 Hz. STOP (X) or "not yet" (E N) sets it False at once.
+motion: /motion/release True, re-published at 2 Hz (at once on any change). STOP (X) or "not yet" (E N) sets it False at once.
 The release also drops by itself when nothing has been heard from the operator for operator_timeout_s
-(radio out of range, page closed), so a lost link always means locked.
+(1.5 s: radio out of range, page closed; checked every 0.1 s), so a lost link means stopped within ~1.6 s:
+cmd_vel_gate locks and sends a zero Twist, base_controller brakes.
 base_controller and cmd_vel_gate obey the release only when they were started ARMED (motors_enabled:=true /
 enable_motion:=true with require_release:=true). Started locked (the default), the release changes nothing.
 
@@ -55,6 +61,7 @@ publishes /cmd_vel or action goals; motion text is refused while either lock is 
 from __future__ import annotations
 
 import math
+import queue
 import threading
 import time
 from collections import deque
@@ -118,7 +125,8 @@ class RadioLink(Node):
         p('explore_repeat_s', 30.0, ro)        # repeat the question while unanswered
         p('explore_reask_s', 0.0, ro)          # after "not yet": ask again after this long (0 = only on request)
         p('rtabmap_db', '/root/.ros/rtabmap.db', ro)   # copied before a map reset
-        p('operator_timeout_s', 8.0, ro)       # release drops when the operator has been silent this long
+        p('operator_timeout_s', 1.5, ro)       # release drops when the operator has been silent this long
+        p('max_cmd_age_s', 2.0, ro)            # a command that waited longer than this (robot busy) is ignored
         p('master_lock_file', '/workspace/debug/state/master_lock', ro)   # 'on' / 'off'; missing = on
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
@@ -157,7 +165,8 @@ class RadioLink(Node):
         self.master = self._load_master()
         self.get_logger().warn(f'master lock {"ON (motors stay locked)" if self.master else "OFF"}')
         self.release_pub = self.create_publisher(Bool, '/motion/release', 10)
-        self.create_timer(0.5, self.publish_release)
+        self.release_sent = (None, 0.0)      # (value, time) last published on /motion/release
+        self.create_timer(0.1, self.publish_release)
         self.explore_pub = self.create_publisher(Bool, '/explore/approved', LATCHED)
         self.explore_state_pub = self.create_publisher(String, '/explore/state', LATCHED)
         self._set_explore(self.explore, log=False)
@@ -167,8 +176,14 @@ class RadioLink(Node):
         self.ser = None
         self.not_radio = {}                  # port -> skip until (monotonic): answered, but not as the radio
         self.port_file = os.path.join(os.path.dirname(str(g('master_lock_file'))), 'radio_port')
+        self.link = {'n': 0, 'gap': 0.0, 'last': 0.0, 'rssi': [], 'boots': 0, 'lost': 0}   # 30 s link report
+        self.create_timer(30.0, self.link_report)
+        self.cmd_q: queue.Queue = queue.Queue(maxsize=50)    # (time read, body) for the worker
+        self.resetting = False
         self.rx_thread = threading.Thread(target=self.radio_loop, daemon=True)
         self.rx_thread.start()
+        self.cmd_thread = threading.Thread(target=self.command_loop, daemon=True)
+        self.cmd_thread.start()
 
     # ---------------------------------------------------------- ROS inputs
     def on_gate(self, m):
@@ -255,13 +270,18 @@ class RadioLink(Node):
         return self.released and not self.master and time.monotonic() - self.op_seen <= float(self.g('operator_timeout_s'))
 
     def publish_release(self):
-        if self.released and time.monotonic() - self.op_seen > float(self.g('operator_timeout_s')):
+        now = time.monotonic()
+        if self.released and now - self.op_seen > float(self.g('operator_timeout_s')):
             self.released = False
-            self.get_logger().warn('operator silent: motion release dropped (locked)')
+            self.drive_pub.publish(String(data='stop'))      # also end a manual drive command
+            self.get_logger().warn(f'operator silent for {now - self.op_seen:.1f} s: motion release dropped (locked)')
             self.send_text('A', 'W Lost contact with the operator: motors locked. Say "continue" to go on.')
             if self.explore == 'Y':
                 self._set_explore('N')
-        self.release_pub.publish(Bool(data=self.release_ok()))
+        ok = self.release_ok()
+        if ok != self.release_sent[0] or now - self.release_sent[1] >= 0.5:   # at once on change, else 2 Hz
+            self.release_sent = (ok, now)
+            self.release_pub.publish(Bool(data=ok))
 
     def set_release(self, on: bool, why: str):
         if on != self.released:
@@ -374,16 +394,62 @@ class RadioLink(Node):
 
     # ---------------------------------------------------------- operator input
     def on_packet(self, body: str):
+        """Reader thread: heartbeat and STOP at once, everything else to the worker with its arrival time."""
         pin = str(self.g('pin') or '')
         if pin:
             if not body.startswith(pin + ' '):
                 self.get_logger().warn('radio packet without the right PIN ignored')
                 return
             body = body[len(pin) + 1:]
-        cmd, _, arg = body.partition(' ')
-        self.op_seen = time.monotonic()
+        cmd = body.partition(' ')[0]
+        now = time.monotonic()
+        L = self.link
+        if L['last']:
+            L['gap'] = max(L['gap'], now - L['last'])
+        L['n'] += 1
+        L['last'] = now
+        self.op_seen = now
         if cmd == 'H':
             return
+        if cmd == 'X':
+            self.run_command(body)
+            return
+        try:
+            self.cmd_q.put_nowait((now, body))
+        except queue.Full:
+            self.get_logger().warn(f'radio command dropped (robot busy, queue full): {body[:40]!r}')
+
+    def link_report(self):
+        """Every 30 s: operator packets heard, longest silence, robot-side signal, ESP32 restarts."""
+        L, now = self.link, time.monotonic()
+        silence = max(L['gap'], now - L['last']) if L['last'] else 0.0
+        r = L['rssi']
+        sig = f'rssi {min(r)}..{max(r)} dBm (avg {sum(r) / len(r):.0f})' if r else 'rssi -'
+        if L['n'] or L['boots'] or L['lost']:
+            self.get_logger().info(f'link 30s: {L["n"]} operator packets, longest silence {silence:.1f} s, {sig}'
+                                   + (f', ESP32 restarted {L["boots"]}x' if L['boots'] else '')
+                                   + (f', bridge reported link lost {L["lost"]}x' if L['lost'] else ''))
+        self.link.update(n=0, gap=0.0, rssi=[], boots=0, lost=0)
+
+    def command_loop(self):
+        """Worker thread: run commands in order; one that waited too long is dropped (never replayed late)."""
+        while rclpy.ok():
+            try:
+                t, body = self.cmd_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            age = time.monotonic() - t
+            if age > float(self.g('max_cmd_age_s')):
+                self.get_logger().warn(f'radio command ignored: it waited {age:.1f} s (robot busy): {body[:40]!r}')
+                self.send(f'K no "{body[:30]}" arrived too late ({age:.0f} s) and was ignored: send it again')
+                continue
+            try:
+                self.run_command(body)
+            except Exception as exc:  # noqa: BLE001  (one bad command must not stop the worker)
+                self.get_logger().error(f'radio command {body[:40]!r} failed: {exc}')
+
+    def run_command(self, body: str):
+        cmd, _, arg = body.partition(' ')
         if cmd == 'X':
             self.set_release(False, 'STOP')          # first: STOP always wins
             self.drive_pub.publish(String(data='stop'))
@@ -466,7 +532,24 @@ class RadioLink(Node):
         if not self.reset_cli.service_is_ready():
             self.send('K no map reset: RTAB-Map is not running')
             return
+        if self.resetting:
+            self.send('K no map reset: one is still running (copying the old map)')
+            return
         self.last_reset = now
+        self.resetting = True
+        self.send('K ok map reset started')
+        self.send_text('R', 'Resetting the map: saving a copy of the old map first (up to a minute for a big map).')
+        threading.Thread(target=self._reset_map_bg, daemon=True).start()
+
+    def _reset_map_bg(self):
+        """Background: the backup of a big rtabmap.db takes ~1 min and must not hold up the radio."""
+        try:
+            self._reset_map_work()
+        finally:
+            self.resetting = False
+            self.last_reset = time.monotonic()      # the 10 s guard counts from the end of the reset
+
+    def _reset_map_work(self):
         db = str(self.g('rtabmap_db'))
         backup = ''
         if os.path.isfile(db):
@@ -577,7 +660,16 @@ class RadioLink(Node):
         raw = raw.strip()
         if raw.startswith('#RSSI'):
             self.radio_state['rssi'] = raw[5:].strip()
-        elif raw.startswith(('#LINK', '#PAIRED', '#READY', '#UNPAIRED', '#ERR')):
+            try:
+                self.link['rssi'].append(int(raw[5:].strip()))
+            except ValueError:
+                pass
+            return
+        if raw.startswith('#READY'):
+            self.link['boots'] += 1          # the robot's ESP32 restarted (brownout?) or the port was reopened
+        if raw.startswith('#LINK lost'):
+            self.link['lost'] += 1
+        if raw.startswith(('#LINK', '#PAIRED', '#READY', '#UNPAIRED', '#ERR')):
             self.get_logger().info(f'radio: {raw[1:]}')
 
     def _parse_rx(self, raw: str):
@@ -592,7 +684,7 @@ class RadioLink(Node):
         if body is None and raw.strip():
             self.get_logger().warn(f'radio: bad line dropped (checksum/format): {raw.strip()[:60]!r}',
                                    throttle_duration_sec=5.0)
-        elif body is not None:
+        elif body is not None and not re.fullmatch(r'(\S+ )?H', body.strip()):   # heartbeats (0.4 s) not logged
             self.get_logger().info(f'radio rx: {body[:40]!r}', throttle_duration_sec=2.0)
         return body
 

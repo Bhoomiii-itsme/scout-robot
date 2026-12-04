@@ -393,6 +393,11 @@ void setup() {
   oledSetup();
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
+  // Radio always listening: with Wi-Fi power save on (the STA default) the radio naps between beacons and
+  // misses ESP-NOW packets; on 4 Dec 2026 the link dropped even at 2 m. Full TX power stated explicitly.
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  esp_wifi_set_max_tx_power(80);               // 80 x 0.25 dBm = 20 dBm (the maximum)
 #if LONG_RANGE
   esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_LR);
 #endif
