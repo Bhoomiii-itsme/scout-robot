@@ -157,7 +157,11 @@
   <joint name="camera_joint" type="fixed">
     <parent link="base_link"/>
     <child link="camera_link"/>
-    <origin xyz="0.0400 0.0020 0.1680" rpy="0 0 0"/>
+    <!-- pitch -0.077 rad = camera body 4.4 deg NOSE UP (measured 4 Dec 2026 with the L515 accelerometer). Negative
+         pitch about y lifts the x axis. The L515's own extrinsics tilt the colour lens another ~1.5 deg up, so
+         base_link -> camera_color_optical_frame comes out ~5.9 deg, matching the 5-6 deg floor-plane fit.
+         The safety node reads that from TF for its floor check. -->
+    <origin xyz="0.0400 0.0020 0.1680" rpy="0 -0.077 0"/>
   </joint>
   <link name="camera_link">
     <visual>

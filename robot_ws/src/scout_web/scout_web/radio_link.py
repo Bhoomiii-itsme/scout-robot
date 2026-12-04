@@ -33,7 +33,8 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
                Releases the brakes and pauses exploring; refused while the master lock is on. operator_drive
                turns it into slow /cmd_vel_operator, so the motion gate and the safety stop still apply.
     W CLEAR    clear the object memory (/memory/clear: object_memory, query_node, decision_node)
-    Z RESET    start a new, empty map (/rtabmap/reset); the old database file is copied first (rtabmap.db.pre_reset_*)
+    Z RESET    start a new, empty map (/rtabmap/reset); the old database file is copied first (rtabmap.db.pre_reset_*).
+               Also clears the object memory (/memory/clear): its positions belong to the old map.
     L <ON|OFF> MASTER LOCK. ON = motors locked whatever the operator answers; OFF = yes/continue release them.
                The site sends it only for text TYPED in the command box ("master lock on" / "master lock off"),
                never for speech; Q text that mentions the master lock is refused here too. The state is saved
@@ -480,8 +481,10 @@ class RadioLink(Node):
         self.get_logger().warn(f'operator reset the map (old database copied to {backup or "nothing: no file"})')
         self.reset_cli.call_async(EmptySrv.Request())
         self.map_reset_pub.publish(Empty())         # web_console + frontier_explorer drop the old map now
+        self.memory_clear_pub.publish(Empty())      # remembered object positions belong to the old map
         self.send('K ok map reset')
-        self.send_text('R', 'Map reset: Scout starts a new, empty map.' + (' The old map file was kept on the robot.' if backup else ''))
+        self.send_text('R', 'Map reset: Scout starts a new, empty map and forgets the objects it had seen.'
+                       + (' The old map file was kept on the robot.' if backup else ''))
 
     def on_packet_text(self, arg: str):
         if True:

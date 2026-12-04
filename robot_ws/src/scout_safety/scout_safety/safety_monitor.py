@@ -8,7 +8,8 @@ Publishes
   /safety/status  std_msgs/String latched, on change: "OK" or "STOP: reason; reason"
 
 Checks (each can be switched off with its parameter)
-  floor drop   (floor_check)   Depth rows where a LEVEL camera at camera_height must see the floor
+  floor drop   (floor_check)   Depth rows where the camera (at camera_height, tilted by its pitch from
+                               the URDF via TF base_link -> depth frame; camera_pitch_deg if no TF) must see the floor
                                0.35-0.9 m ahead, inside the robot's width. If many pixels there read
                                much FARTHER than the floor (stairs / ledge / hole) -> STOP after
                                drop_frames consecutive frames. Optionally also when almost no pixel
@@ -36,19 +37,41 @@ from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 
-def floor_drop_metrics(depth_m, fx, fy, cx, cy, cam_h, half_width, z_min, z_max, drop_ratio, step=4):
+def floor_z(v, fy, cy, cam_h, pitch_up=0.0):
+    """Depth (along the optical axis) at which row v sees a flat floor, or None if the row looks above it.
+
+    pitch_up: camera tilt in radians, + = nose up. The ray of row v points a = atan((v - cy) / fy) below
+    the optical axis, so a - pitch_up below the horizon; it meets the floor at range cam_h / sin(a - pitch_up),
+    i.e. depth cam_h * cos(a) / sin(a - pitch_up). Level camera: cam_h * fy / (v - cy).
+    """
+    a = math.atan2(v - cy, fy)
+    below = a - pitch_up
+    if below <= 1e-3:
+        return None
+    return cam_h * math.cos(a) / math.sin(below)
+
+
+def floor_drop_metrics(depth_m, fx, fy, cx, cy, cam_h, half_width, z_min, z_max, drop_ratio, step=4,
+                       pitch_up=0.0):
     """Return (drop_fraction, invalid_fraction, n_checked) over the floor band.
 
-    depth_m: HxW float array in metres (0 = no return). Level camera assumed:
-    a floor pixel in row v (below cy) is at depth z = cam_h * fy / (v - cy).
+    depth_m: HxW float array in metres (0 = no return). pitch_up: camera tilt in radians (+ = nose up);
+    0 = level camera, where a floor pixel in row v (below cy) is at depth z = cam_h * fy / (v - cy).
     """
     h, w = depth_m.shape
-    v0 = int(math.ceil(cy + cam_h * fy / z_max))
-    v1 = int(math.floor(cy + cam_h * fy / z_min))
+    if pitch_up == 0.0:
+        v0 = int(math.ceil(cy + cam_h * fy / z_max))
+        v1 = int(math.floor(cy + cam_h * fy / z_min))
+    else:   # z_exp falls with v: first row with z_exp <= z_max .. last row with z_exp >= z_min
+        rows = [v for v in range(max(int(cy) + 1, 0), h) if (floor_z(v, fy, cy, cam_h, pitch_up) or 1e9) <= z_max
+                and floor_z(v, fy, cy, cam_h, pitch_up) >= z_min]
+        v0, v1 = (rows[0], rows[-1]) if rows else (h, h - 1)
     v0, v1 = max(v0, 0), min(v1, h - 1)
     n = drop = invalid = 0
     for v in range(v0, v1 + 1, step):
-        z_exp = cam_h * fy / (v - cy)
+        z_exp = floor_z(v, fy, cy, cam_h, pitch_up)
+        if z_exp is None:
+            continue
         du = int(half_width * fx / z_exp)
         u0, u1 = max(int(cx - du), 0), min(int(cx + du), w - 1)
         row = depth_m[v, u0:u1 + 1:step]
@@ -72,6 +95,9 @@ class SafetyMonitor(Node):
         d('base_frame', 'base_link')
         d('floor_check', True)
         d('camera_height', 0.2095)     # m, lens above floor (URDF: 0.0415 + 0.168)
+        # Camera tilt (+ = nose up). Read from TF (base_link -> the depth image's frame, i.e. the URDF's
+        # camera_joint) so the floor check and the map use the same number; this value only while that TF is missing.
+        d('camera_pitch_deg', 0.0)
         d('robot_half_width', 0.12)    # m, from the URDF footprint
         d('floor_z_min', 0.35)         # m, L515 is unreliable closer than ~0.3 m
         d('floor_z_max', 0.90)
@@ -92,7 +118,8 @@ class SafetyMonitor(Node):
                                     'floor_z_max', 'drop_ratio', 'drop_fraction', 'invalid_is_drop',
                                     'invalid_fraction', 'drop_frames', 'check_hz', 'depth_timeout_s',
                                     'odom_timeout_s', 'tf_timeout_s', 'min_voltage', 'min_percentage',
-                                    'require_battery', 'odom_frame', 'base_frame')}
+                                    'require_battery', 'odom_frame', 'base_frame', 'camera_pitch_deg')}
+        self.pitch_up = None     # radians, + = nose up, from TF once available (fixed joint: read once)
 
         self.K = None
         self.last_depth = None
@@ -151,7 +178,8 @@ class SafetyMonitor(Node):
         fx, fy, cx, cy = self.K
         drop, invalid, n = floor_drop_metrics(depth, fx, fy, cx, cy, self.p['camera_height'],
                                               self.p['robot_half_width'], self.p['floor_z_min'],
-                                              self.p['floor_z_max'], self.p['drop_ratio'])
+                                              self.p['floor_z_max'], self.p['drop_ratio'],
+                                              pitch_up=self.camera_pitch(msg.header.frame_id))
         self.floor_metrics = (drop, invalid, n)
         bad = (n == 0 or drop >= self.p['drop_fraction'] or
                (self.p['invalid_is_drop'] and invalid >= self.p['invalid_fraction']))
@@ -172,6 +200,22 @@ class SafetyMonitor(Node):
                 self.floor_reason = 'floor drop ahead (no depth return where the floor should be)'
         else:
             self.floor_reason = ''
+
+    def camera_pitch(self, frame):
+        """Camera tilt in radians (+ = nose up): the optical axis (z of the depth frame) seen from base_link."""
+        if self.pitch_up is None and frame:
+            try:
+                q = self.tf.lookup_transform(self.p['base_frame'], frame, Time()).transform.rotation
+                # third column of the rotation matrix = the optical axis in base_link
+                ax = 2 * (q.x * q.z + q.w * q.y)
+                ay = 2 * (q.y * q.z - q.w * q.x)
+                az = 1 - 2 * (q.x * q.x + q.y * q.y)
+                self.pitch_up = math.atan2(az, math.hypot(ax, ay))
+                self.get_logger().info(f'camera pitch from TF ({self.p["base_frame"]}->{frame}): '
+                                       f'{math.degrees(self.pitch_up):+.1f} deg (+ = nose up)')
+            except TransformException:
+                pass
+        return self.pitch_up if self.pitch_up is not None else math.radians(self.p['camera_pitch_deg'])
 
     @staticmethod
     def wall_close(depth, cx, cy) -> bool:
