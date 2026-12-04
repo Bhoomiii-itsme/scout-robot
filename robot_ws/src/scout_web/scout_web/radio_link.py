@@ -342,7 +342,10 @@ class RadioLink(Node):
         elif self._locked():
             self.send_text('R', 'Exploring approved, but Scout cannot drive yet: ' + self._why_locked() + '.')
         else:
-            self.send_text('R', 'Motors released: Scout may move. Press STOP or say "stop" to lock them.')
+            self.send_text('R', 'Brakes off. ' + ('Scout is in autonomous mode, so it starts exploring now.'
+                                if self.mode.startswith('A') else
+                                'Switch to Autonomous mode to let Scout explore on its own, or say forward / back / '
+                                'left / right.') + ' STOP or "stop" puts the brakes on.')
         self.send_status()
 
     @staticmethod

@@ -5,17 +5,21 @@
     -> /explore/navigate_to_pose (goal_mux, lowest priority) -> Nav2 -> cmd_vel_gate -> base (locks)
 
 Runs only while /explore/approved is True (set by radio_link when the operator says yes to
-"Start exploring" or "Continue"). False (STOP, "not yet", lost link) cancels the current goal at once.
+"Start exploring" or "Continue": that only releases the brakes) AND the agent mode is AUTONOMOUS_AGENT
+(require_autonomous). Losing either (STOP, "not yet", lost link, human mode) cancels the goal at once.
 Nothing here bypasses a lock: goal_mux rejects explore goals without approval, cmd_vel_gate and
 base_controller still need the operator's release, and the safety monitor can stop everything.
 
 Goal choice: clusters of >= min_frontier_cells cells; score = size / (1 + distance). A goal that fails or
 times out is blacklisted (blacklist_radius_m) so the robot does not try the same spot forever.
-When no frontier is left, it reports "Exploration finished" on /user_response.
+When no frontier is left it keeps ROAMING: a random free spot roam_min_m..roam_max_m away, clear of walls
+and away from recent goals, so Scout keeps moving (Nav2 avoids obstacles) until stopped. The decision
+engine's goals (goal_mux priority 2) override these (priority 1).
 """
 from __future__ import annotations
 
 import math
+import random
 import threading
 import time
 from collections import deque
@@ -94,7 +98,11 @@ class FrontierExplorer(Node):
         p("blacklist_radius_m", 0.5)
         p("period_s", 2.0)
         p("finish_after_s", 40.0)          # "finished" only after no frontier for this long ...
-        p("min_known_cells", 300)          # ... in a map with at least this many known cells (fresh map: wait)
+        p("min_known_cells", 300)
+        p("require_autonomous", True)      # drive only in AUTONOMOUS_AGENT mode (human mode: no self-driving)
+        p("roam", True)                    # no frontier left: keep moving to random free spots
+        p("roam_min_m", 0.8)
+        p("roam_max_m", 3.0)          # ... in a map with at least this many known cells (fresh map: wait)
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.g = g
         self.approved = False
@@ -120,7 +128,11 @@ class FrontierExplorer(Node):
         self.map_t = 0.0
         self.map_cli = self.create_client(GetMap, "/rtabmap/get_map")
         self.map_call = None
+        self.released = False
+        self.autonomous = not bool(g("require_autonomous"))
+        self.recent: deque = deque(maxlen=6)          # recent goals (map frame): roam somewhere else
         self.create_subscription(Bool, "/explore/approved", self.on_approved, LATCHED)
+        self.create_subscription(String, "/agent_mode", self.on_mode, 10)
         self.create_subscription(Empty, "/map_reset", self.on_map_reset, 10)
         self.create_timer(float(g("period_s")), self.tick)
         self.set_state("idle: waiting for the operator")
@@ -157,17 +169,30 @@ class FrontierExplorer(Node):
                 self.get_logger().warn(f"get_map failed: {exc}", throttle_duration_sec=30.0)
         self.map_call.add_done_callback(done)
 
+    def on_mode(self, msg: String) -> None:
+        if not bool(self.g("require_autonomous")):
+            return
+        auto = msg.data.strip().upper().startswith("AUTONOMOUS")
+        if auto != self.autonomous:
+            self.autonomous = auto
+            self.update_active("autonomous mode" if auto else "human monitoring mode")
+
     def on_approved(self, msg: Bool) -> None:
-        was, self.approved = self.approved, bool(msg.data)
+        self.released = bool(msg.data)
+        self.update_active("operator " + ("released the brakes" if self.released else "stopped"))
+
+    def update_active(self, why: str) -> None:
+        was, self.approved = self.approved, self.released and self.autonomous
+        if not self.approved:
+            self.set_state("waiting: " + ("switch to autonomous mode" if self.released else "brakes on"))
         if was and not self.approved:
-            self.get_logger().info("exploring paused by the operator: cancelling the goal")
+            self.get_logger().info(f"exploring paused ({why}): cancelling the goal")
             self.cancel()
-            self.set_state("paused by the operator")
         elif self.approved and not was:
             self.finished_told = self.empty_told = False
             self.nogoal_since = None
             self.blacklist.clear()
-            self.get_logger().info("exploring approved")
+            self.get_logger().info(f"exploring started ({why})")
             self.set_state("exploring")
 
     def cancel(self) -> None:
@@ -231,6 +256,31 @@ class FrontierExplorer(Node):
                 best, best_score = (x, y), score
         return best
 
+    def pick_roam_goal(self) -> Optional[Tuple[float, float]]:
+        """A random free cell roam_min_m..roam_max_m away, clear of walls, away from recent/failed goals."""
+        m = self.map
+        i = m.info
+        grid = np.asarray(m.data, dtype=np.int8).reshape(i.height, i.width)
+        robot = self.robot_xy(m.header.frame_id or self.g("map_frame"))
+        if robot is None:
+            return None
+        clear = max(1, int(round(float(self.g("wall_clearance_m")) / i.resolution)))
+        rows, cols = np.nonzero((grid >= 0) & (grid <= 25))
+        if rows.size == 0:
+            return None
+        xs = i.origin.position.x + (cols + 0.5) * i.resolution
+        ys = i.origin.position.y + (rows + 0.5) * i.resolution
+        d = np.hypot(xs - robot[0], ys - robot[1])
+        ok = np.nonzero((d >= float(self.g("roam_min_m"))) & (d <= float(self.g("roam_max_m"))))[0]
+        avoid = list(self.blacklist) + list(self.recent)
+        for k in random.sample(list(ok), min(len(ok), 200)):
+            x, y = float(xs[k]), float(ys[k])
+            if any(math.hypot(x - ax, y - ay) < float(self.g("blacklist_radius_m")) for ax, ay in avoid):
+                continue
+            if clear_of_walls(grid, int(rows[k]), int(cols[k]), clear):
+                return x, y
+        return None
+
     # ------------------------------------------------------------------ loop
     def tick(self) -> None:
         if self.approved:
@@ -246,6 +296,11 @@ class FrontierExplorer(Node):
                 self.cancel()
             return
         goal = self.pick_goal()
+        roaming = False
+        if goal is None and self.g("roam") and self.map is not None:
+            goal, roaming = self.pick_roam_goal(), True
+            if goal is None:
+                roaming = False
         if goal is None:
             if self.map is None or self.robot_xy(self.map.header.frame_id or "map") is None:
                 return
@@ -280,8 +335,9 @@ class FrontierExplorer(Node):
         msg.pose.pose.orientation.w = 1.0
         self.busy = True
         self.goal_xy_map = goal
+        self.recent.append(goal)
         self.get_logger().info(f"explore goal ({goal[0]:.2f}, {goal[1]:.2f}) map -> ({gxy[0]:.2f}, {gxy[1]:.2f}) {self.g('goal_frame')}")
-        self.set_state(f"going to ({goal[0]:.1f}, {goal[1]:.1f})")
+        self.set_state(f"{'roaming' if roaming else 'exploring'}: going to ({goal[0]:.1f}, {goal[1]:.1f})")
         self.client.send_goal_async(msg).add_done_callback(self.on_accept)
 
     def on_accept(self, fut) -> None:
