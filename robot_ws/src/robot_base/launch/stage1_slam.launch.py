@@ -114,6 +114,8 @@ def launch_setup(context):
     motors_enabled = _true(context, 'motors_enabled')
     cam_fps = _arg(context, 'cam_fps')
     depth_fps = _arg(context, 'depth_fps')
+    cam_res = _arg(context, 'cam_res')
+    depth_res = _arg(context, 'depth_res')
     vo_gpu = {'off': {}, 'gftt': {'GFTT/Gpu': 'true'},
               'gftt_orb': {'GFTT/Gpu': 'true', 'ORB/Gpu': 'true'},
               'flow': {'GFTT/Gpu': 'true', 'Vis/CorType': '1', 'Vis/CorFlowGpu': 'true'}}[_arg(context, 'vo_gpu')]
@@ -122,8 +124,8 @@ def launch_setup(context):
     with open(os.path.join(pkg, 'urdf', 'scout_robot.urdf')) as f:
         robot_description = f.read()
 
-    acts = [LogInfo(msg=f'Stage 1 SLAM  ekf={use_ekf} rtabmap={use_rtabmap}  color 640x480@{cam_fps}  '
-                        f'depth 640x480@{depth_fps}  MOTORS {("ARMED (operator release)" if _true(context, "require_release") else "ENABLED") if motors_enabled else "LOCKED"}')]
+    acts = [LogInfo(msg=f'Stage 1 SLAM  ekf={use_ekf} rtabmap={use_rtabmap}  color {cam_res}@{cam_fps}  '
+                        f'depth {depth_res}@{depth_fps}  MOTORS {("ARMED (operator release)" if _true(context, "require_release") else "ENABLED") if motors_enabled else "LOCKED"}')]
 
     # 1. base controller -- script: ros2 run robot_base base_controller -p serial_port:=...
     acts.append(Node(
@@ -153,8 +155,8 @@ def launch_setup(context):
             'enable_gyro': 'true',
             'enable_accel': 'true',
             'unite_imu_method': '2',
-            'rgb_camera.profile': f'640x480x{cam_fps}',
-            'depth_module.profile': f'640x480x{depth_fps}',
+            'rgb_camera.profile': f'{cam_res}x{cam_fps}',
+            'depth_module.profile': f'{depth_res}x{depth_fps}',
             'config_file': os.path.join(cfg, 'realsense_l515.yaml'),   # global_time_enabled
             'initial_reset': _arg(context, 'cam_reset'),   # USB reset of the L515 first: after a cold boot it
                                                            # often streams colour but no depth until reset
@@ -200,6 +202,9 @@ def launch_setup(context):
             parameters=[{
                 'frame_id': 'base_footprint',
                 'odom_frame_id': 'odom',
+                # map->odom at 10 Hz (default 20): every rclpy TF listener on the robot unpacks each /tf
+                # message, and 8 Python nodes have one (4 Dec 2026 load work). map->odom changes slowly.
+                'tf_delay': 0.1,
                 # How much rtabmap trusts odometry between two map nodes. The default (0.001 = 3 cm / 1.8 deg)
                 # is far tighter than Scout's EKF really is, so rtabmap threw away correct loop closures
                 # ("wrong loop closure ... graph error ratio 3.3-9.8", 4 Dec 2026) and the drift stayed in the map.
@@ -253,6 +258,10 @@ def generate_launch_description():
                               description='hardware-reset the L515 at start. Off by default: the reset itself can hang ("Resetting device..." and no images)'),
         DeclareLaunchArgument('cam_fps', default_value='15'),
         DeclareLaunchArgument('depth_fps', default_value='30'),
+        # CPU test (4 Dec 2026): the driver aligns every depth frame to colour on the CPU (~70-85 % of a core).
+        # Lower cam_res (aligned depth takes the colour size) and/or depth_fps:=15 cut that work.
+        DeclareLaunchArgument('cam_res', default_value='640x480'),
+        DeclareLaunchArgument('depth_res', default_value='640x480'),
         DeclareLaunchArgument('check_running', default_value='true'),
         DeclareLaunchArgument('vo_gpu', default_value='off'),
         DeclareLaunchArgument('rtabmap_gpu', default_value='false'),

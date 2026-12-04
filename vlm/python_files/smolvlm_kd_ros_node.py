@@ -139,9 +139,15 @@ class KdVlmNode(Node):
         self.rgb = self.depth = None
         self.asked = threading.Event()
         self.stopping = threading.Event()
-        self.create_subscription(ImageMsg, "/camera/color/image_raw", self.on_rgb, qos_profile_sensor_data)
-        self.create_subscription(ImageMsg, "/camera/aligned_depth_to_color/image_raw",
-                                 self.on_depth, qos_profile_sensor_data)
+        # On-demand frames (4 Dec 2026): rclpy unpacks EVERY image a subscription receives (~0.6-0.9 MB each,
+        # 6-10/s), which cost ~40 % of a CPU core although YOLO uses one frame per check. The image
+        # subscriptions now exist only while the worker asks for a frame (once per detect_period).
+        # Subscriptions are created and destroyed only in the executor thread (self.pump timer).
+        self.want = threading.Event()      # worker wants a fresh rgb (+ depth) pair
+        self.got = threading.Event()       # pump: fresh frames stored (or gave up waiting)
+        self.subs = None                   # (rgb_sub, depth_sub, opened_at) while a frame is wanted
+        self.fresh_rgb = self.fresh_depth = False
+        self.create_timer(0.05, self.pump)
         self.create_subscription(Empty, "/vlm/trigger", lambda _m: self.asked.set(), 10)
         self.seen = {}           # class name -> last time seen (monotonic)
         self.memory = []         # object_memory's list: [{label, frame, x, y, ...}]
@@ -189,18 +195,48 @@ class KdVlmNode(Node):
 
     def on_rgb(self, msg):
         with self.lock:
-            self.rgb = msg
+            self.rgb = msg; self.fresh_rgb = True
 
     def on_depth(self, msg):
         with self.lock:
-            self.depth = msg
+            self.depth = msg; self.fresh_depth = True
+
+    def pump(self):
+        """Executor thread: open the image subscriptions while a frame is wanted, close them once a fresh
+        colour frame (and depth, up to depth_wait s longer) has arrived, or after frame_timeout s."""
+        now = time.monotonic()
+        if self.want.is_set() and self.subs is None:
+            with self.lock:
+                self.fresh_rgb = self.fresh_depth = False
+            self.subs = (self.create_subscription(ImageMsg, "/camera/color/image_raw", self.on_rgb,
+                                                  qos_profile_sensor_data),
+                         self.create_subscription(ImageMsg, "/camera/aligned_depth_to_color/image_raw",
+                                                  self.on_depth, qos_profile_sensor_data), now)
+            return
+        if self.subs is None:
+            return
+        with self.lock:
+            fr, fd = self.fresh_rgb, self.fresh_depth
+        waited = now - self.subs[2]
+        if (fr and (fd or waited > self.a.depth_wait)) or waited > self.a.frame_timeout:
+            self.destroy_subscription(self.subs[0]); self.destroy_subscription(self.subs[1])
+            self.subs = None
+            self.want.clear(); self.got.set()
+
+    def grab(self):
+        """Worker thread: ask pump for a fresh frame pair; returns (rgb, depth) or (None, None)."""
+        self.got.clear(); self.want.set()
+        self.got.wait(self.a.frame_timeout + 1.0)
+        with self.lock:
+            if not self.fresh_rgb:
+                return None, None
+            return self.rgb, (self.depth if self.fresh_depth else None)
 
     def loop(self):
         a = self.a
         last_cap = time.monotonic() - a.interval + a.first_after   # first fallback caption soon after start
         while not self.stopping.wait(a.detect_period):
-            with self.lock:
-                rgb, depth = self.rgb, self.depth
+            rgb, depth = self.grab()
             if rgb is None or rgb.encoding not in ("rgb8", "bgr8"):
                 continue
             try:
@@ -253,18 +289,20 @@ class KdVlmNode(Node):
                     continue
                 self.asked.clear()
 
-                crop, label, dist = img, "full image (no detections)", None
+                frame, label, dist = img, "full image (no detections)", None
                 if r.boxes is not None and len(r.boxes):
                     xyxy = r.boxes.xyxy.cpu().numpy()
                     area = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
                     i = int(max(new_idx, key=lambda k: area[k])) if (why.startswith("new") and new_idx) else int(area.argmax())
                     x1, y1, x2, y2 = [int(v) for v in xyxy[i]]
-                    crop = img.crop((x1, y1, x2, y2))
+                    # The VLM sees the WHOLE frame (user's choice, 4 Dec 2026), not a crop of the box: captions
+                    # describe the scene. The box still names the object and gives its distance, which
+                    # semantic_bridge uses to place it in the map.
                     label = f"{r.names[int(r.boxes.cls[i])]} box ({x1},{y1},{x2},{y2})"
                     if depth is not None and (depth.height, depth.width) == (rgb.height, rgb.width):
                         dist = box_distance(to_metres(depth), x1, y1, x2, y2)
                 t1 = time.perf_counter()
-                text = caption(self.proc, self.vlm, self.chat, crop)
+                text = caption(self.proc, self.vlm, self.chat, frame)
                 vlm_ms = 1000 * (time.perf_counter() - t1)
                 last_cap = time.monotonic()
                 d = f"{dist:.2f}" if dist is not None else "unknown"
@@ -290,6 +328,9 @@ def main():
     ap.add_argument("--memory_frame", default="map", help="frame of object_memory's positions (default map)")
     ap.add_argument("--confirm", type=int, default=1, help="checks in a row before a class counts (default 1 = seen once is enough)")
     ap.add_argument("--detect_period", type=float, default=1.0, help="YOLO check every N s (default 1)")
+    ap.add_argument("--frame_timeout", type=float, default=2.0, help="give up on a frame after N s (default 2)")
+    ap.add_argument("--depth_wait", type=float, default=0.6,
+                    help="after the colour frame, wait up to N s more for depth (default 0.6)")
     ap.add_argument("--min_gap", type=float, default=3.0, help="never caption closer than N s (default 3)")
     ap.add_argument("--forget", type=float, default=120.0,
                     help="a class counts as new if unseen for N s (default 120)")
