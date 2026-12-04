@@ -1,0 +1,14 @@
+[Unit]
+Description=Scout power/temperature log, 1 s, from boot (debug/power_log.sh)
+DefaultDependencies=no
+After=local-fs.target
+Before=docker.service
+
+[Service]
+ExecStart=/bin/bash /usr/local/bin/scout_power_log.sh
+Restart=always
+RestartSec=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
