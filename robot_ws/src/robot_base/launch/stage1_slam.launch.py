@@ -221,8 +221,8 @@ def generate_launch_description():
         DeclareLaunchArgument('require_release', default_value='true',
                               description='true = even when motors_enabled, the wheels turn only while the operator '
                                           'has released motion (/motion/release from radio_link)'),
-        DeclareLaunchArgument('cam_reset', default_value='true',
-                              description='hardware-reset the L515 at start (fixes "colour but no depth" after boot)'),
+        DeclareLaunchArgument('cam_reset', default_value='false',
+                              description='hardware-reset the L515 at start. Off by default: the reset itself can hang ("Resetting device..." and no images)'),
         DeclareLaunchArgument('cam_fps', default_value='15'),
         DeclareLaunchArgument('depth_fps', default_value='30'),
         DeclareLaunchArgument('check_running', default_value='true'),
