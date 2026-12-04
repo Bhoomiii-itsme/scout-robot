@@ -82,6 +82,9 @@ class GoalMux(Node):
                 callback_group=cb,
             )
         self._state_pub = self.create_publisher(String, "goal_mux/active", 10)
+        self._state = "idle"
+        # repeated every second: cmd_vel_gate lets Nav2's velocities through only while a goal is active
+        self.create_timer(1.0, lambda: self._state_pub.publish(String(data=self._state)))
         self.create_subscription(Bool, self.get_parameter("safety_stop_topic").value, self._on_stop, 10,
                                  callback_group=cb)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -222,6 +225,7 @@ class GoalMux(Node):
             pass  # caller's goal already finished
 
     def _publish_state(self, s: str) -> None:
+        self._state = s
         self._state_pub.publish(String(data=s))
 
 

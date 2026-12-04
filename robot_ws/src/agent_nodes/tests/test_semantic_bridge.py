@@ -69,3 +69,12 @@ def test_knife_is_warning_not_investigated():
     e = DecisionEngine(mode=AgentMode.AUTONOMOUS_AGENT)
     d = e.process_scene(_scene("knife", (1.5, 0.0), "A knife on a table.", "knife-1"), Pose2D(0, 0, 0), 1.0)
     assert d.decision_type.value == "ALERT" and d.alert_level == "WARNING"
+
+
+def test_caption_with_frame_stamp_still_parses():
+    from agent_nodes.semantic_bridge import STAMP_RE, parse
+    s = ("caption=a chair; object=chair box (10,20,30,40); distance_m=1.50; trigger=new:chair; "
+         "stamp=1796350000.123456789")
+    c = parse(s)
+    assert c["label"] == "chair" and abs(c["distance"] - 1.5) < 1e-9
+    assert STAMP_RE.search(s).group("s") == "1796350000.123456789"

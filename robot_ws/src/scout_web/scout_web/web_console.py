@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import mimetypes
 import os
 import queue
@@ -360,7 +361,7 @@ class WebConsole(Node):
 
     def on_caption(self, msg: String) -> None:
         self.hub.touch('/vlm/caption')
-        self.hub.event('caption', {'text': msg.data})
+        self.hub.event('caption', {'text': re.sub(r'; stamp=[\d.]+', '', msg.data)})
 
     def on_response(self, msg: String) -> None:
         self.hub.touch('/user_response')

@@ -28,7 +28,7 @@ Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRE
     M <H|A>    mode: H = human monitoring (always allowed), A = autonomous (a motion command: refused while locked)
     V <F|B|L|R|S> drive: forward / back / turn left / turn right, kept up until stop (S, X or "stop").
                Releases the brakes and pauses exploring; refused while the master lock is on. operator_drive
-               turns it into slow /cmd_vel_nav2, so the motion gate and the safety stop still apply.
+               turns it into slow /cmd_vel_operator, so the motion gate and the safety stop still apply.
     W CLEAR    clear the object memory (/memory/clear: object_memory, query_node, decision_node)
     Z RESET    start a new, empty map (/rtabmap/reset); the old database file is copied first (rtabmap.db.pre_reset_*)
     L <ON|OFF> MASTER LOCK. ON = motors locked whatever the operator answers; OFF = yes/continue release them.
@@ -135,7 +135,8 @@ class RadioLink(Node):
         self.ready_logged = False
         self.net = '-'
 
-        self.create_subscription(String, '/vlm/caption', lambda m: self.send_text('C', m.data), 10)
+        self.create_subscription(String, '/vlm/caption',      # the frame stamp is for the robot's nodes only
+                                 lambda m: self.send_text('C', re.sub(r'; stamp=[\d.]+', '', m.data)), 10)
         self.create_subscription(String, '/user_response', lambda m: self.send_text('R', m.data), 10)
         self.radio_state = {}
         self.create_subscription(String, '/cmd_vel_gate/state', self.on_gate, LATCHED)
@@ -167,6 +168,8 @@ class RadioLink(Node):
         self.net_tick()
 
         self.ser = None
+        self.not_radio = {}                  # port -> skip until (monotonic): answered, but not as the radio
+        self.port_file = os.path.join(os.path.dirname(str(g('master_lock_file'))), 'radio_port')
         self.rx_thread = threading.Thread(target=self.radio_loop, daemon=True)
         self.rx_thread.start()
 
@@ -558,16 +561,41 @@ class RadioLink(Node):
         else:
             self.ser.write(line.encode('ascii') + b'\n')
 
-    def _pick_port(self):
+    def _pick_ports(self):
+        """Candidate radio ports. 'auto': every USB serial device (never /dev/ttyTHS*), the one that answered
+        last time first. Other USB ESP32s may be plugged in (e.g. the motor board for power), so each auto
+        candidate must answer the bridge's #STATUS before it is used (see radio_loop)."""
         port = str(self.g('port'))
-        if port == 'auto':
-            cands = sorted(glob.glob('/dev/serial/by-id/*')) + sorted(glob.glob('/dev/ttyUSB*')) + sorted(glob.glob('/dev/ttyACM*'))
-            pref = [c for c in cands if any(k in c for k in ('CP210', 'CH34', 'CH9102', 'Espressif', 'USB_JTAG', 'Silicon_Labs', '1a86'))]
-            port = (pref or cands or [''])[0]
-        real = os.path.realpath(port) if port else ''
-        if not port or os.path.basename(real).startswith('ttyTHS'):
-            raise RuntimeError('no USB radio found' if not port else f'{port} is the motor UART, refusing')
-        return port
+        if port != 'auto':
+            cands = [port]
+        else:
+            byid = sorted(glob.glob('/dev/serial/by-id/*'))
+            seen = {os.path.realpath(c) for c in byid}
+            cands = byid + [c for c in sorted(glob.glob('/dev/ttyUSB*')) + sorted(glob.glob('/dev/ttyACM*'))
+                            if os.path.realpath(c) not in seen]
+            try:
+                with open(self.port_file) as fh:
+                    last = fh.read().strip()
+                if last in cands:
+                    cands.remove(last)
+                    cands.insert(0, last)
+            except OSError:
+                pass
+        out = [c for c in cands if c and not os.path.basename(os.path.realpath(c)).startswith('ttyTHS')]
+        if not out:
+            raise RuntimeError('no USB radio found' if not cands else f'{cands[0]} is the motor UART, refusing')
+        return out
+
+    def _is_bridge(self, ser) -> bool:
+        """True if the device on ser answers like the ESP-NOW bridge firmware (#READY / #STATUS / #PAIRED)."""
+        ser.reset_input_buffer()
+        ser.write(b'#STATUS\n')
+        end, buf = time.monotonic() + 3.0, b''
+        while time.monotonic() < end:
+            buf += ser.read(256)
+            if re.search(rb'#(STATUS|READY|PAIRED|UNPAIRED|LINK)', buf):
+                return True
+        return False
 
     def _bridge_notice(self, raw: str):
         raw = raw.strip()
@@ -599,13 +627,37 @@ class RadioLink(Node):
         while rclpy.ok():
             if self.ser is None:
                 try:
-                    port = self._pick_port()
-                    self.ser = serial.Serial(port, int(self.g('baud')), timeout=0.1)
-                    self.get_logger().info(f'radio open on {port} ({self.g("mode")}, {self.g("baud")} baud)')
-                    if self.g('mode') == 'espnow':
-                        time.sleep(1.5)            # opening the port resets most ESP32 boards
-                        self.ser.reset_input_buffer()
-                        self.ser.write(b'#STATUS\n')
+                    auto = str(self.g('port')) == 'auto' and self.g('mode') == 'espnow'
+                    for port in self._pick_ports():
+                        if auto and time.monotonic() < self.not_radio.get(port, 0.0):
+                            continue
+                        ser = None
+                        try:
+                            ser = serial.Serial()
+                            ser.port, ser.baudrate, ser.timeout = port, int(self.g('baud')), 0.1
+                            ser.dtr = ser.rts = False      # do not pull EN / IO0: a probed board keeps running
+                            ser.open()
+                            if self.g('mode') == 'espnow':
+                                time.sleep(1.5)            # some boards still reset on open: let them boot
+                                if auto and not self._is_bridge(ser):
+                                    # another board (e.g. the motor ESP32 on USB for power): leave it alone
+                                    self.not_radio[port] = time.monotonic() + 600.0
+                                    raise RuntimeError('no #STATUS answer, skipped for 10 min')
+                        except Exception as exc:  # noqa: BLE001  (busy / vanished / not the radio): next port
+                            if ser is not None and ser.is_open:
+                                ser.close()
+                            self.get_logger().warn(f'{port} not used as the radio ({exc})', throttle_duration_sec=30.0)
+                            continue
+                        self.ser = ser
+                        self.get_logger().info(f'radio open on {port} ({self.g("mode")}, {self.g("baud")} baud)')
+                        try:
+                            with open(self.port_file, 'w') as fh:
+                                fh.write(port + '\n')
+                        except OSError:
+                            pass
+                        break
+                    if self.ser is None:
+                        raise RuntimeError('no USB serial device answered as the radio bridge')
                 except Exception as exc:
                     self.get_logger().warn(f'radio not available ({exc}); retrying', throttle_duration_sec=30.0)
                     time.sleep(5.0)

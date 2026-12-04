@@ -38,6 +38,21 @@ except ImportError:  # pragma: no cover
     Node = object
 
 CAP_RE = re.compile(r"caption=(?P<text>.*?); object=(?P<obj>.*?); distance_m=(?P<d>[^;]*)")
+
+STAMP_RE = re.compile(r"; stamp=(?P<s>\d+\.\d+)")
+
+
+def lookup_at(tf, target: str, source: str, text: str):
+    """Transform at the caption's camera-frame time (the VLM answers seconds later, the robot may have
+    turned meanwhile); falls back to the latest transform (old captions or no stamp)."""
+    m = STAMP_RE.search(text or "")
+    if m:
+        try:
+            return tf.lookup_transform(target, source, Time(nanoseconds=int(round(float(m.group("s")) * 1e9))))
+        except Exception:  # noqa: BLE001  (extrapolation / buffer too short)
+            pass
+    return tf.lookup_transform(target, source, Time())
+
 BOX_RE = re.compile(r"^(?P<label>.+?) box \((?P<x1>-?\d+),(?P<y1>-?\d+),(?P<x2>-?\d+),(?P<y2>-?\d+)\)$")
 
 
@@ -137,9 +152,9 @@ class SemanticBridge(Node):
         if m.data:
             self.vlm_trigger_pub.publish(Empty())
 
-    def to_frame(self, lx: float, ly: float) -> Optional[Tuple[float, float]]:
+    def to_frame(self, lx: float, ly: float, raw: str = "") -> Optional[Tuple[float, float]]:
         try:
-            t = self.tf.lookup_transform(str(self.g("map_frame")), str(self.g("camera_frame")), Time())
+            t = lookup_at(self.tf, str(self.g("map_frame")), str(self.g("camera_frame")), raw)
         except Exception:  # noqa: BLE001
             return None
         tr, yaw = t.transform.translation, _yaw(t.transform.rotation)
@@ -167,7 +182,7 @@ class SemanticBridge(Node):
             brg = bearing(c["box"], *self.K)
             o.bearing_rad = brg
             if c["distance"] is not None:
-                xy = self.to_frame(*camera_point(c["distance"], brg))
+                xy = self.to_frame(*camera_point(c["distance"], brg), raw=m.data)
         if xy is not None:
             o.position.x, o.position.y = float(xy[0]), float(xy[1])
             o.has_position = True

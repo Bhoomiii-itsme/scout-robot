@@ -30,6 +30,20 @@ LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability
 CAP_RE = re.compile(r"caption=(?P<text>.*?); object=(?P<obj>.*?); distance_m=(?P<d>[^;]*)")
 BOX_RE = re.compile(r"^(?P<label>.+?) box \((?P<x1>-?\d+),(?P<y1>-?\d+),(?P<x2>-?\d+),(?P<y2>-?\d+)\)$")
 
+STAMP_RE = re.compile(r"; stamp=(?P<s>\d+\.\d+)")
+
+
+def lookup_at(tf, target: str, source: str, text: str):
+    """Transform at the caption's camera-frame time (the VLM answers seconds later, the robot may have
+    turned meanwhile); falls back to the latest transform (old captions or no stamp)."""
+    m = STAMP_RE.search(text or "")
+    if m:
+        try:
+            return tf.lookup_transform(target, source, Time(nanoseconds=int(round(float(m.group("s")) * 1e9))))
+        except Exception:  # noqa: BLE001  (extrapolation / buffer too short)
+            pass
+    return tf.lookup_transform(target, source, Time())
+
 
 def parse_caption(s: str) -> Optional[Dict[str, Any]]:
     m = CAP_RE.search(s or "")
@@ -43,7 +57,7 @@ def parse_caption(s: str) -> Optional[Dict[str, Any]]:
     except ValueError:
         dist = None
     return {"text": m.group("text").strip(), "label": b.group("label").strip().lower(), "distance": dist,
-            "box": tuple(int(b.group(k)) for k in ("x1", "y1", "x2", "y2"))}
+            "box": tuple(int(b.group(k)) for k in ("x1", "y1", "x2", "y2")), "raw": s}
 
 
 def yaw_of(q) -> float:
@@ -119,7 +133,7 @@ class ObjectMemoryNode(Node):
         lx, ly = d, -(u - cx) * d / fx                 # camera_link: x forward, y left (d = depth along the axis)
         for frame in (str(self.g("map_frame")), str(self.g("fallback_frame"))):
             try:
-                t = self.tf.lookup_transform(frame, str(self.g("camera_frame")), Time())
+                t = lookup_at(self.tf, frame, str(self.g("camera_frame")), c.get("raw", ""))
             except Exception:  # noqa: BLE001
                 continue
             tr, yaw = t.transform.translation, yaw_of(t.transform.rotation)

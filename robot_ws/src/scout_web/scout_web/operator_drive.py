@@ -1,7 +1,7 @@
 """operator_drive: "forward" / "back" until "stop"; "left" / "right" turn on the spot by turn_deg (90) and stop.
 
 Subscribes: /operator/drive (String: forward | back | left | right | stop), /motion/release (Bool).
-Publishes:  Twist on output_topic (default /cmd_vel_nav2, the motion gate's input) at rate_hz while a
+Publishes:  Twist on output_topic (default /cmd_vel_operator, an input of the motion gate) at rate_hz while a
             direction is active, and /operator/drive_state (String, latched).
 
 Everything downstream still applies: cmd_vel_gate (release, safety stop, speed cap) and base_controller.
@@ -27,7 +27,7 @@ class OperatorDrive(Node):
     def __init__(self) -> None:
         super().__init__("operator_drive")
         p = self.declare_parameter
-        p("output_topic", "/cmd_vel_nav2")
+        p("output_topic", "/cmd_vel_operator")   # cmd_vel_gate extra input (needs no Nav2 goal)
         p("linear_speed", 0.12)      # m/s (firmware stalls below ~0.09 m/s per wheel)
         p("angular_speed", 0.7)      # rad/s (in-place turn: ~0.11 m/s per wheel)
         p("rate_hz", 10.0)
@@ -38,6 +38,7 @@ class OperatorDrive(Node):
         self.v, self.w = float(g("linear_speed")), float(g("angular_speed"))
         self.dir = "stop"
         self.yaw = None
+        self.yaw_t = 0.0
         self.turned = 0.0
         self.last_yaw = None
         self.turn_t0 = 0.0
@@ -62,6 +63,7 @@ class OperatorDrive(Node):
     def on_odom(self, m: Odometry) -> None:
         q = m.pose.pose.orientation
         self.yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        self.yaw_t = time.monotonic()
 
     def on_drive(self, m: String) -> None:
         d = (m.data or "").strip().lower()
@@ -82,10 +84,14 @@ class OperatorDrive(Node):
                 dy = math.atan2(math.sin(self.yaw - self.last_yaw), math.cos(self.yaw - self.last_yaw))
                 self.turned += abs(dy)
             self.last_yaw = self.yaw
-            # no odometry: time-based fallback; never longer than 3x the nominal turn time
+            # odometry missing or frozen (e.g. wheel odom silent): time-based fallback. Never longer than
+            # 2x the nominal turn time, so a stuck wheel or odometry can not make it spin round and round.
             nominal = self.turn_goal / max(self.w, 0.1)
-            el = time.monotonic() - self.turn_t0
-            if self.turned >= self.turn_goal or (self.yaw is None and el >= nominal) or el >= 3 * nominal + 2:
+            now = time.monotonic()
+            el = now - self.turn_t0
+            no_odom = self.yaw is None or now - self.yaw_t > 0.5
+            stuck = el >= nominal and self.turned < 0.5 * self.turn_goal      # odometry not following the turn
+            if self.turned >= self.turn_goal or ((no_odom or stuck) and el >= nominal) or el >= 2 * nominal:
                 self.set_dir("stop", f"turned {math.degrees(self.turned):.0f} deg")
                 return
         t = Twist()

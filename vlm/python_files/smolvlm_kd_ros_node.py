@@ -15,7 +15,7 @@ Event-triggered, not back to back:
 
 Subscribes : /camera/color/image_raw, /camera/aligned_depth_to_color/image_raw, /vlm/trigger (Empty)
 Publishes  : /vlm/caption (String, same format as blip_ros_node.py)
-             caption=<text>; object=<class> box (x1,y1,x2,y2); distance_m=<m|unknown>; trigger=<why>
+             caption=<text>; object=<class> box (x1,y1,x2,y2); distance_m=<m|unknown>; trigger=<why>; stamp=<s>
 Read-only for motion: it publishes nothing the base listens to.
 
 usage (vlm-transformer container):
@@ -268,7 +268,9 @@ class KdVlmNode(Node):
                 vlm_ms = 1000 * (time.perf_counter() - t1)
                 last_cap = time.monotonic()
                 d = f"{dist:.2f}" if dist is not None else "unknown"
-                self.pub.publish(String(data=f"caption={text}; object={label}; distance_m={d}; trigger={why}"))
+                st = rgb.header.stamp          # the frame's time: listeners place the object with the TF of THEN
+                self.pub.publish(String(data=f"caption={text}; object={label}; distance_m={d}; trigger={why}; "
+                                             f"stamp={st.sec}.{st.nanosec:09d}"))
                 self.get_logger().info(
                     f"[{why}] yolo {yolo_ms:.0f} ms, vlm {vlm_ms:.0f} ms | {label} @ {d} m | {text}")
             except Exception as exc:   # keep the node alive; one bad frame shouldn't stop captions

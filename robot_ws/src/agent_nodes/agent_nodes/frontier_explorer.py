@@ -117,13 +117,15 @@ class FrontierExplorer(Node):
         p("require_autonomous", True)      # drive only in AUTONOMOUS_AGENT mode (human mode: no self-driving)
         p("roam", True)                    # no frontier left: keep moving to random free spots
         p("roam_min_m", 0.8)
+        p("wander", True)                  # no frontier and no free cell to roam to (bad / tiny map): drive
+        p("wander_m", 1.0)                 # this far ahead (or turned), Nav2's live costmap avoids obstacles
         p("recover", True)                 # back up + turn towards unexplored space on a drop / wall
         p("recover_back_s", 2.0)
         p("recover_speed", 0.12)
         p("recover_turn_speed", 0.7)
         p("recover_cooldown_s", 6.0)
         p("recover_max", 4)                # this many recoveries in a row without progress -> pause and say so
-        p("cmd_topic", "/cmd_vel_nav2")
+        p("cmd_topic", "/cmd_vel_recovery")   # cmd_vel_gate extra input (back-up / turn, no Nav2 goal)
         p("hazard_pause_s", 15.0)          # CRITICAL alert: stop exploring this long
         p("hazard_keepout_m", 1.5)         # no explore/roam goal this close to a remembered hazard
         p("roam_max_m", 3.0)          # ... in a map with at least this many known cells (fresh map: wait)
@@ -165,6 +167,7 @@ class FrontierExplorer(Node):
         self.create_subscription(Empty, "/map_reset", self.on_map_reset, 10)
         self.safety = "UNKNOWN"
         self.odom_yaw: Optional[float] = None
+        self.odom_t = 0.0
         self.rec = None                 # recovery state: dict(phase, t0, side, turned, last_yaw)
         self.rec_done_t = 0.0
         self.rec_count = 0
@@ -296,6 +299,7 @@ class FrontierExplorer(Node):
     def on_odom(self, m: Odometry) -> None:
         q = m.pose.pose.orientation
         self.odom_yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        self.odom_t = time.monotonic()
 
     def robot_pose(self, frame: str) -> Optional[Tuple[float, float, float]]:
         try:
@@ -367,7 +371,12 @@ class FrontierExplorer(Node):
                 r["turned"] += abs(math.atan2(math.sin(d), math.cos(d)))
             r["last_yaw"] = self.odom_yaw
             w = abs(float(self.g("recover_turn_speed")))
-            if r["turned"] >= math.radians(82) or now - r["t0"] > 3 * (math.pi / 2) / w + 2:
+            # odometry silent / frozen: stop on time; never more than 2x the nominal 90-degree turn time
+            nominal = math.radians(82) / w
+            no_odom = self.odom_yaw is None or now - self.odom_t > 0.5
+            stuck = r["turned"] < math.radians(41)                     # odometry not following the turn
+            if r["turned"] >= math.radians(82) or ((no_odom or stuck) and now - r["t0"] > nominal) \
+                    or now - r["t0"] > 2 * nominal:
                 self.cmd_pub.publish(Twist())
                 self.rec = None
                 self.rec_done_t = now
@@ -433,6 +442,30 @@ class FrontierExplorer(Node):
                 best, best_score = (x, y), score
         return best
 
+    def pick_wander_goal(self) -> Optional[Tuple[float, float]]:
+        """Last resort so autonomous mode keeps moving: a point wander_m away, straight ahead first, then
+        turned +-45, +-90, 135, 180 deg. Ignores the SLAM grid (it can be wrong); Nav2's live obstacle
+        costmap plans around what the camera sees, and a failed try is blacklisted like any goal."""
+        frame = self.map.header.frame_id or self.g("map_frame")
+        try:
+            t = self.tf.lookup_transform(frame, self.g("base_frame"), Time())
+        except TransformException:
+            return None
+        q, x0, y0 = t.transform.rotation, t.transform.translation.x, t.transform.translation.y
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        d = float(self.g("wander_m"))
+        avoid = list(self.blacklist)[-20:] + list(self.recent)[-3:]
+        for deg in (0, 45, -45, 90, -90, 135, -135, 180):
+            a = yaw + math.radians(deg)
+            x, y = x0 + d * math.cos(a), y0 + d * math.sin(a)
+            if any(math.hypot(x - ax, y - ay) < float(self.g("blacklist_radius_m")) for ax, ay in avoid):
+                continue
+            if self.near_hazard(x, y):
+                continue
+            return x, y
+        self.blacklist.clear()             # boxed in by old failures: forget them and try again next tick
+        return None
+
     def pick_roam_goal(self) -> Optional[Tuple[float, float]]:
         """A random free cell roam_min_m..roam_max_m away, clear of walls, away from recent/failed goals."""
         m = self.map
@@ -485,6 +518,11 @@ class FrontierExplorer(Node):
             goal, roaming = self.pick_roam_goal(), True
             if goal is None:
                 roaming = False
+        wandering = False
+        if goal is None and self.g("wander") and self.map is not None:
+            goal, wandering = self.pick_wander_goal(), True
+            if goal is None:
+                wandering = False
         if goal is None:
             if self.map is None or self.robot_xy(self.map.header.frame_id or "map") is None:
                 return
@@ -521,7 +559,8 @@ class FrontierExplorer(Node):
         self.goal_xy_map = goal
         self.recent.append(goal)
         self.get_logger().info(f"explore goal ({goal[0]:.2f}, {goal[1]:.2f}) map -> ({gxy[0]:.2f}, {gxy[1]:.2f}) {self.g('goal_frame')}")
-        self.set_state(f"{'roaming' if roaming else 'exploring'}: going to ({goal[0]:.1f}, {goal[1]:.1f})")
+        self.set_state(f"{'wandering' if wandering else 'roaming' if roaming else 'exploring'}: "
+                       f"going to ({goal[0]:.1f}, {goal[1]:.1f})")
         self.client.send_goal_async(msg).add_done_callback(self.on_accept)
 
     def on_accept(self, fut) -> None:

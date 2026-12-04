@@ -95,6 +95,11 @@ late = [l for t, l in serial_lines if t >= t0 + 0.5 and l.startswith('v,') and n
 check(f'safety stop wins while released (gate={st.get("gate")}, moving lines after 0.5 s: {len(late)})',
       not late and st.get('gate', '').startswith('STOPPED'))
 run(1.0, release=True)
+t0 = time.monotonic(); run(5.0, release=True, stop_val=True, v=-0.1)     # backing off during a safety stop
+rev = [t for t, l in serial_lines if t >= t0 and l.startswith('v,-')]
+check(f'safety stop: reverse allowed but capped near 3 s (reverse for {(rev[-1] - rev[0]) if rev else 0:.1f} s)',
+      rev and 2.0 <= rev[-1] - rev[0] <= 3.8)
+run(1.0, release=True)
 t0 = time.monotonic(); run(2.0, release=False)
 late = [l for t, l in serial_lines if t >= t0 + 0.3 and l.startswith('v,') and not l.startswith('v,0.000,0.000')]
 check(f'STOP (release False): locked at once (moving lines after 0.3 s: {len(late)}, gate={st.get("gate")}, '

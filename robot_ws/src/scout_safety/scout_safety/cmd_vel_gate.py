@@ -2,6 +2,7 @@
 """cmd_vel gate: the ONLY node allowed to publish /cmd_vel for autonomy.
 
     Nav2 (velocity_smoother, behavior_server) -> /cmd_vel_nav2 -> [cmd_vel_gate] -> /cmd_vel -> base_controller
+    operator_drive -> /cmd_vel_operator, frontier_explorer recovery -> /cmd_vel_recovery (extra_inputs)
 
 Safety rules
   * motion_enabled (default FALSE, read-only): while false nothing is forwarded, ever.
@@ -57,6 +58,15 @@ class CmdVelGate(Node):
         # SPOT, still pass, so the operator / the explorer's recovery can back away and turn (0 = off).
         # Anything with forward speed stays blocked.
         self.declare_parameter('reverse_on_stop', 0.12, ro)
+        self.declare_parameter('reverse_max_s', 3.0, ro)    # s of reversing allowed per safety stop (blind!)
+        # Other velocity sources with their own topics (operator drive buttons, explorer recovery): forwarded
+        # under the same release / safety rules, but WITHOUT the Nav2-goal check below.
+        self.declare_parameter('extra_inputs', [''], ro)
+        # Nav2 (input_topic) is forwarded only while goal_mux has a goal active (+ nav_grace_s). Nav2's own
+        # recoveries (spin / wait) and the controller can keep publishing for ~20 s after a goal was cancelled
+        # or aborted (seen on 4 Dec 2026); without a goal nobody wants that motion. '' = check off.
+        self.declare_parameter('nav_active_topic', '', ro)
+        self.declare_parameter('nav_grace_s', 1.0, ro)
         self.declare_parameter('input_timeout', 0.5)        # s
         self.declare_parameter('stop_topics', ['/safety/stop'], ro)
         self.declare_parameter('stop_timeout', 1.0)         # s, stale stop source => STOP
@@ -75,7 +85,14 @@ class CmdVelGate(Node):
         self.stop_timeout = float(g('stop_timeout'))
 
         self.pub = self.create_publisher(Twist, g('output_topic'), 10)
-        self.create_subscription(Twist, g('input_topic'), self.on_cmd, 10)
+        self.create_subscription(Twist, g('input_topic'), lambda m: self.on_cmd(m, nav=True), 10)
+        for t in g('extra_inputs'):
+            if t:
+                self.create_subscription(Twist, t, lambda m: self.on_cmd(m, nav=False), 10)
+        self.nav_state, self.nav_state_t, self.nav_idle_since = None, 0.0, None
+        self.nav_dropped = 0
+        if g('nav_active_topic'):
+            self.create_subscription(String, g('nav_active_topic'), self.on_nav_state, 10)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub = self.create_publisher(String, 'cmd_vel_gate/state', latched)
@@ -87,6 +104,7 @@ class CmdVelGate(Node):
                 self.create_subscription(Bool, t, lambda m, t=t: self.on_stop(t, m), 10)
 
         self.last_in = None
+        self.rev_used, self.rev_t, self.rev_why = 0.0, None, ''   # reverse time used in the current stop
         self.zero_sent = True
         self.blocked_count = 0
         self.capped_count = 0
@@ -148,7 +166,33 @@ class CmdVelGate(Node):
         return ''
 
     # ---------------------------------------------------------------- commands
-    def on_cmd(self, msg: Twist):
+    def on_nav_state(self, msg: String):
+        now = time.monotonic()
+        idle = msg.data.strip().lower() == 'idle'
+        if idle and self.nav_idle_since is None:
+            self.nav_idle_since = now
+        elif not idle:
+            self.nav_idle_since = None
+        self.nav_state, self.nav_state_t = msg.data, now
+
+    def nav_allowed(self) -> bool:
+        """Nav2 velocity wanted? Unknown state (no goal_mux / not heard for 3 s) keeps the old behaviour."""
+        if not self.get_parameter('nav_active_topic').value or self.nav_state is None:
+            return True
+        now = time.monotonic()
+        if now - self.nav_state_t > 3.0:
+            return True
+        return self.nav_idle_since is None or now - self.nav_idle_since <= float(self.get_parameter('nav_grace_s').value)
+
+    def on_cmd(self, msg: Twist, nav: bool = True):
+        if nav and not self.nav_allowed():
+            # dropped whole (zeros too, so they can not interleave with the operator's drive commands);
+            # the input timeout below still sends one clean zero
+            if msg.linear.x != 0.0 or msg.angular.z != 0.0:
+                self.nav_dropped += 1
+                self.get_logger().warn(f'Nav2 velocity without an active goal dropped ({self.nav_dropped}): '
+                                       'leftover recovery / controller output', throttle_duration_sec=5.0)
+            return
         self.last_in = time.monotonic()
         if not self.enabled:
             self.blocked_count += 1
@@ -161,6 +205,20 @@ class CmdVelGate(Node):
         rev = float(self.get_parameter('reverse_on_stop').value)
         reverse = msg.linear.x < 0.0 and abs(msg.angular.z) < 0.05
         spin = abs(msg.linear.x) < 0.01 and msg.angular.z != 0.0
+        if not why:
+            self.rev_used, self.rev_t, self.rev_why = 0.0, None, ''
+        elif why != self.rev_why:
+            self.rev_used, self.rev_t, self.rev_why = 0.0, None, why
+        if reverse and why:
+            # the camera looks forward: reversing is blind, so only a short back-off per stop
+            now = time.monotonic()
+            if self.rev_t is not None and now - self.rev_t < 0.5:
+                self.rev_used += now - self.rev_t
+            self.rev_t = now
+            if self.rev_used > float(self.get_parameter('reverse_max_s').value):
+                reverse = False
+                self.get_logger().warn(f'STOPPED ({why}): reverse limit reached, not backing further',
+                                       throttle_duration_sec=2.0)
         if why and rev > 0.0 and (reverse or spin) and 'silent' not in why:
             out = Twist()
             if reverse:

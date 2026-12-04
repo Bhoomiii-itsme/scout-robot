@@ -210,13 +210,20 @@ function sendStop() {
   if (!R.port) { notice('Connect the radio first: STOP travels over the radio link.'); return; }
   enqueue('X', true);
   addMsg('chat', 'me', 'STOP · sending…');
-  clearTimeout(stopRetry);
-  stopRetry = setTimeout(() => enqueue('X', true), 2500);   // repeat once unless the robot acknowledged
+  clearInterval(stopRetry);
+  let n = 0;                                 // STOP matters most: repeat every 1.5 s (up to 5 times) until acknowledged
+  stopRetry = setInterval(() => {
+    if (++n > 5 || !R.port) { clearInterval(stopRetry); stopRetry = null;
+      if (n > 5) addMsg('chat', 'blocked', 'STOP not acknowledged by the robot: the radio link may be down. The robot locks itself when it hears nothing for 8 s.'); return; }
+    enqueue('X', true);
+  }, 1500);
 }
+// which K answer belongs to which retried command (a K for another command must not cancel its retries)
+const ACK_FOR = { V: /^drive|master lock/, M: /^mode/, E: /^(explore|not yet)/, W: /^memory/, L: /^master/, Z: /^map/ };
 function onAck(text) {
-  RETRY.body = null;
   const [ok, ...rest] = text.split(' '); const what = rest.join(' ');
-  if (what === 'stop') { clearTimeout(stopRetry); addMsg('chat', 'bot', 'Stop received.'); return; }
+  if (RETRY.body) { const re = ACK_FOR[RETRY.body[0]]; if (!re || re.test(what) || ok === 'no') RETRY.body = null; }
+  if (what === 'stop') { clearInterval(stopRetry); stopRetry = null; addMsg('chat', 'bot', 'Stop received.'); return; }
   if (what === 'describe') return;
   if (what === 'explore' || what === 'not yet') return;
   if (pendingMsg) {
@@ -261,7 +268,8 @@ function renderStatus() {
   $('modeBadge').textContent = s.mode || 'MODE ?';
   $('modeHuman').setAttribute('aria-pressed', String(s.mode === 'HUMAN MONITORING'));
   $('modeAuto').setAttribute('aria-pressed', String(s.mode === 'AUTONOMOUS'));
-  $('modeAuto').title = s.locked ? 'Refused while the motors are locked' : 'Scout picks its own goals';
+  $('modeAuto').title = s.master ? 'Master lock ON: switches mode, but the motors stay locked'
+    : 'Scout picks its own goals (also releases the brakes; STOP locks them)';
   renderExplore(); netFromStatus();
   const p = s.pose;
   $('kv').innerHTML = [

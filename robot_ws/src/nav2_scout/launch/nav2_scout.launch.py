@@ -81,6 +81,9 @@ def _launch_setup(context, *args, **kwargs):
                 "motion_enabled": LaunchConfiguration("enable_motion").perform(context).lower() == "true",
                 "require_release": LaunchConfiguration("require_release").perform(context).lower() == "true",
                 "input_topic": "/cmd_vel_nav2",
+                # operator drive buttons + explorer back-up/turn: same release + safety rules, no goal needed
+                "extra_inputs": ["/cmd_vel_operator", "/cmd_vel_recovery"],
+                "nav_active_topic": "/goal_mux/active",   # Nav2 output only while a goal is active
                 "output_topic": "/cmd_vel",
                 "max_linear": 0.25,
                 "max_angular": 1.2,
