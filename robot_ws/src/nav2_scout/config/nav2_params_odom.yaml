@@ -93,8 +93,9 @@ controller_server:
 
     progress_checker:
       plugin: "nav2_controller::SimpleProgressChecker"
-      required_movement_radius: 0.15  # must move 15 cm ...
-      movement_time_allowance: 20.0   # ... within 20 s, else the goal fails (stuck)
+      required_movement_radius: 0.10  # must move 10 cm ...
+      movement_time_allowance: 30.0   # ... within 30 s, else the goal fails (stuck). 5 Dec 2026: was 15 cm in
+                                      # 20 s; turning in place first does not count, so a big turn used it up
     general_goal_checker:
       stateful: true
       plugin: "nav2_controller::SimpleGoalChecker"

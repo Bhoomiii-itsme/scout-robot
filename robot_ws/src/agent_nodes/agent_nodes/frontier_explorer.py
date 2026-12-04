@@ -94,6 +94,17 @@ def clusters(mask: np.ndarray) -> List[List[Tuple[int, int]]]:
     return out
 
 
+def frontier_score(size: int, dist_m: float, turn_rad: float, turn_weight_m: float) -> float:
+    """Bigger and nearer frontiers win; a goal off to the side or behind costs its turn as extra distance
+    (turn_weight_m metres per radian), so Scout prefers to keep going instead of turning round (5 Dec 2026)."""
+    return size / (1.0 + dist_m + turn_weight_m * abs(turn_rad))
+
+
+def heading_to(x0: float, y0: float, yaw0: float, x: float, y: float) -> float:
+    """Signed turn (rad, -pi..pi) from heading yaw0 at (x0, y0) to face (x, y)."""
+    return math.atan2(math.sin(math.atan2(y - y0, x - x0) - yaw0), math.cos(math.atan2(y - y0, x - x0) - yaw0))
+
+
 def clear_of_walls(grid: np.ndarray, r: int, c: int, cells: int) -> bool:
     r0, r1 = max(0, r - cells), min(grid.shape[0], r + cells + 1)
     c0, c1 = max(0, c - cells), min(grid.shape[1], c + cells + 1)
@@ -127,6 +138,7 @@ class FrontierExplorer(Node):
         p("recover_turn_speed", 0.7)
         p("recover_cooldown_s", 6.0)
         p("release_silence_s", 4.0)        # /motion/release silent this long = treat as locked (pause exploring)
+        p("turn_weight_m", 0.5)            # frontier choice: 1 rad of turning counts like 0.5 m more distance
         p("sensor_stop_grace_s", 3.0)       # goal ended this soon after a camera/odom dropout: retry, no recovery
         p("recover_max", 4)                # this many recoveries in a row without progress -> pause and say so
         p("cmd_topic", "/cmd_vel_recovery")   # cmd_vel_gate extra input (back-up / turn, no Nav2 goal)
@@ -428,11 +440,12 @@ class FrontierExplorer(Node):
             return None
         i = m.info
         grid = np.asarray(m.data, dtype=np.int8).reshape(i.height, i.width)
-        robot = self.robot_xy(m.header.frame_id or self.g("map_frame"))
+        robot = self.robot_pose(m.header.frame_id or self.g("map_frame"))
         if robot is None:
             self.get_logger().warn(f"no {m.header.frame_id}->{self.g('base_frame')} transform yet", throttle_duration_sec=10.0)
             return None
         clear = max(1, int(round(float(self.g("wall_clearance_m")) / i.resolution)))
+        turn_w = float(self.g("turn_weight_m"))
         best, best_score = None, -1.0
         for cl in clusters(find_frontiers(grid)):
             if len(cl) < int(self.g("min_frontier_cells")):
@@ -452,7 +465,7 @@ class FrontierExplorer(Node):
                 continue
             if self.near_hazard(x, y):
                 continue
-            score = len(cl) / (1.0 + d)
+            score = frontier_score(len(cl), d, heading_to(robot[0], robot[1], robot[2], x, y), turn_w)
             if score > best_score:
                 best, best_score = (x, y), score
         return best
@@ -569,7 +582,11 @@ class FrontierExplorer(Node):
         msg.pose.header.frame_id = self.g("goal_frame")
         msg.pose.header.stamp = self.get_clock().now().to_msg()
         msg.pose.pose.position.x, msg.pose.pose.position.y = gxy
-        msg.pose.pose.orientation.w = 1.0
+        # Face the way Scout travels (5 Dec 2026). w = 1 meant "end facing +x": Nav2 turns to the goal heading
+        # on arrival, so every goal ended with a turn on the spot towards +x, whichever way Scout came.
+        here = self.robot_xy(self.g("goal_frame"))
+        yaw = math.atan2(gxy[1] - here[1], gxy[0] - here[0]) if here is not None else 0.0
+        msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
         self.busy = True
         self.goal_xy_map = goal
         self.recent.append(goal)
