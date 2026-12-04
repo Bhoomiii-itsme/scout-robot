@@ -64,7 +64,7 @@ down)
   pkill -INT -f 'lib/rtabmap_slam/rtabmap' 2>/dev/null
   for i in $(seq 1 30); do pgrep -f 'lib/rtabmap_slam/rtabmap' >/dev/null || break; sleep 1; done
   pgrep -f 'lib/rtabmap_slam/rtabmap' >/dev/null && echo "WARNING: rtabmap still saving after 30 s; sending TERM (it saves on TERM too)"
-  pkill -TERM -f "agent_nodes/lib|scout_safety/lib|nav2_|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|robot_base/base_controller|robot_base/gyro_bias|rtabmap|robot_state_publisher|realsense2_camera_node|ekf_node" 2>/dev/null; sleep 2
+  pkill -TERM -f "agent_nodes/lib|scout_safety/lib|nav2_|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|robot_base/base_controller|robot_base/gyro_bias|scout_cpp/gyro_bias|rtabmap|robot_state_publisher|realsense2_camera_node|ekf_node" 2>/dev/null; sleep 2
   left=$(pgrep -af "agent_nodes/lib|scout_safety/lib|controller_server|planner_server|bt_navigator|behavior_server|velocity_smoother|lifecycle_manager|depthimage|base_controller|gyro_bias|rtabmap|realsense2_camera_node|ekf_node|robot_state_publisher|ros2 launch" | grep -v pgrep)
   [ -z "$left" ] && echo "all stopped" || echo "STILL RUNNING: $left";;
 esac

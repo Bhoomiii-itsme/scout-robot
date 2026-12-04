@@ -176,8 +176,17 @@ def launch_setup(context):
 
     if use_ekf and not handheld and _true(context, 'gyro_bias'):
         # 4b. gyro bias remover: /camera/imu -> /camera/imu_unbiased (the EKF's yaw-rate input)
+        # C++ port (scout_cpp, 5 Dec 2026): same topics and maths, ~1/5 of the CPU of the Python node.
+        # Falls back to the Python node when scout_cpp is not built (or gyro_bias_cpp:=false).
+        pkg = 'robot_base'
+        if _true(context, 'gyro_bias_cpp'):
+            try:
+                get_package_share_directory('scout_cpp')
+                pkg = 'scout_cpp'
+            except Exception:  # noqa: BLE001  (PackageNotFoundError)
+                acts.append(LogInfo(msg='scout_cpp not built: using the Python gyro_bias'))
         acts.append(TimerAction(period=T_CAMERA, actions=[Node(
-            package='robot_base', executable='gyro_bias', name='gyro_bias', output='screen')]))
+            package=pkg, executable='gyro_bias', name='gyro_bias', output='screen')]))
     if slam:
         acts += slam_nodes(context, cfg, use_ekf, handheld, use_rtabmap, vo_gpu, rtabmap_gpu, t0)
     return acts
@@ -292,6 +301,8 @@ def generate_launch_description():
         DeclareLaunchArgument('grid_raytracing', default_value='true'),
         DeclareLaunchArgument('grid_ground', default_value='0.03', description='rtabmap Grid/MaxGroundHeight (m)'),
         DeclareLaunchArgument('grid_range', default_value='3.0', description='rtabmap Grid/RangeMax (m)'),
+        DeclareLaunchArgument('gyro_bias_cpp', default_value='true',
+                              description='true = the C++ gyro_bias from scout_cpp when it is built (else Python)'),
         DeclareLaunchArgument('gyro_bias', default_value='true',
                               description='true = EKF uses /camera/imu_unbiased from the gyro_bias node'),
         DeclareLaunchArgument('link_refining', default_value='true', description='rtabmap RGBD/NeighborLinkRefining'),
