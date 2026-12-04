@@ -401,13 +401,9 @@ class RadioLink(Node):
                 return
             if m == 'H':
                 self.on_packet_text('switch to human monitoring mode')
-            elif self.master:
-                self.send('K no the master lock is on: type "master lock off" first')
             else:
-                # a mode switch is not itself motion: the wheels still turn only while released (yes/continue)
-                self.query_pub.publish(String(data='switch to autonomous mode'))
-                self.get_logger().info('radio: mode -> autonomous (master lock off)')
-                self.send('K ok mode')
+                self.to_autonomous()
+
         elif cmd == 'Z':
             if arg.strip().upper() == 'RESET':
                 self.reset_map()
@@ -427,6 +423,15 @@ class RadioLink(Node):
             self.send_status()
         elif cmd == 'Q':
             self.on_packet_text(arg)
+
+    def to_autonomous(self):
+        if self.master:
+            self.send('K no the master lock is on: type "master lock off" first')
+            return
+        # a mode switch is not itself motion: the wheels still turn only while released (yes/continue)
+        self.query_pub.publish(String(data='switch to autonomous mode'))
+        self.get_logger().info('radio: mode -> autonomous (master lock off)')
+        self.send('K ok mode')
 
     def reset_map(self):
         now = time.monotonic()
@@ -458,6 +463,9 @@ class RadioLink(Node):
         if True:
             text = clean_text(arg)
             if not text:
+                return
+            if re.search(r'\b(switch|change|go|set|put)\b.*\bauto(nomous)?\b|^auto(nomous)?( mode)?$', text, re.I):
+                self.to_autonomous()          # same as the Autonomous button: allowed when the master lock is off
                 return
             if re.search(r'master\s*-?\s*lock', text, re.I):
                 self.send('K no the master lock can only be changed by typing "master lock on/off" on the website')
