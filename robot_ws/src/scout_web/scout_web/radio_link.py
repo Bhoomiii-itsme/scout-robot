@@ -519,6 +519,9 @@ class RadioLink(Node):
             if re.search(r'\b(switch|change|go|set|put)\b.*\bauto(nomous)?\b|^auto(nomous)?( mode)?$', text, re.I):
                 self.to_autonomous()          # same as the Autonomous button: allowed when the master lock is off
                 return
+            if re.match(r'^(please )?(start |begin )?explor(e|ing)( the area| now)?$|^yes,? (start )?explor', text, re.I):
+                self.on_explore_answer('Y')   # same as the "Start exploring" button
+                return
             if re.search(r'master\s*-?\s*lock', text, re.I):
                 self.send('K no the master lock can only be changed by typing "master lock on/off" on the website')
                 return

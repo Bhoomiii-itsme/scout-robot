@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Callable, Deque, Dict, Optional, Tuple
@@ -267,6 +268,23 @@ class QueryNode(Node):
             text += " No alerts so far."
         return text
 
+    def _where_text(self, label: str) -> str:
+        label = label.strip().lower()
+        seen = None
+        for cand in dict.fromkeys([label, label[:-1] if label.endswith("s") else label, label.split()[-1] if label else ""]):
+            if cand:
+                seen = self._find_long(cand) or self._memory.find(cand)
+                if seen is not None:
+                    break
+        if seen is None:
+            return f"I have not seen a {label} yet." if label else "Where is what? Say for example 'where is the chair'."
+        x, y = seen.position[0], seen.position[1]
+        ago = max(0.0, time.time() - seen.seen_at) if seen.seen_at > 1e9 else None
+        when = "" if ago is None else (f", {int(ago)} s ago" if ago < 120 else f", {int(ago // 60)} min ago")
+        pose = self._robot_pose()
+        far = "" if pose is None else f", about {math.hypot(x - pose.x, y - pose.y):.1f} m from me"
+        return f"I last saw a {seen.label} at ({x:.1f}, {y:.1f}) on the map{far}{when}."
+
     def _on_query(self, msg: String) -> None:
         intent = self._parser.parse(msg.data)
         self.get_logger().info(f"query {msg.data!r} -> {intent}")
@@ -282,12 +300,14 @@ class QueryNode(Node):
             self._reply("Scanning now.")
         elif intent.kind == "STATUS":
             self._reply(self._status_text())
+        elif intent.kind == "WHERE":
+            self._reply(self._where_text(intent.target or ""))
         elif intent.kind == "NAVIGATE":
             self._navigate(intent)
         else:
             self._reply(
                 "Sorry, I didn't understand. Try: 'go to the door', 'what do you see?', "
-                "'what have you observed?', 'any hazards?', 'switch to autonomous mode' or 'stop'."
+                "'what have you observed?', 'where is the chair?', 'any hazards?', 'autonomous mode' or 'stop'."
             )
 
     # ---------------------------------------------------------- navigation

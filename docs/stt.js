@@ -166,7 +166,7 @@ async function listenStart() {
     LISTEN.audio = { stream, ac, node, rec }; LISTEN.on = true;
     track.onended = () => { listenStop(); hint.textContent = 'The microphone was disconnected.'; };
     listenUi('on');
-    hint.textContent = `Listening with "${track.label || 'microphone'}". Say "Scout, …" for a command; "stop" always works.`;
+    hint.textContent = `Listening with "${track.label || 'microphone'}". Just say the command (no "Scout" needed), e.g. "autonomous", "forward", "what do you see"; "stop" always works.`;
     localStorage.setItem('scoutOp.listen', '1');
   } catch (e) {
     const why = e.name === 'NotAllowedError' ? 'Chrome blocked the microphone: click the 🔒/mic icon in the address bar and allow it, then try again.'
@@ -200,6 +200,10 @@ function onHeard(t) {             // no wake word needed: every phrase is a comm
   if (dv) { hint.textContent = `Heard "${t}": drive`; drive(dv); return; }
   const yn = typeof yesNo === 'function' ? yesNo(cmd) : null;
   if (yn && cmd.split(' ').length <= 4) { hint.textContent = `Heard "${t}": ${yn}`; answerExplore(yn === 'yes'); return; }
+  const one = cmd.toLowerCase().replace(/[.!?]+$/, '');
+  if (/^(autonomous|autonomy|auto)( mode)?$/.test(one)) { hint.textContent = `Heard "${t}": autonomous mode`; sendCommand('switch to autonomous mode'); return; }
+  if (/^(human|manual|monitoring|human monitoring)( mode)?$/.test(one)) { hint.textContent = `Heard "${t}": human monitoring`; sendCommand('switch to human monitoring mode'); return; }
+  if (/^(describe|look|explore)$/.test(one)) { hint.textContent = `Heard "${t}": ${one}`; sendCommand(one === 'explore' ? 'explore' : 'what do you see'); return; }
   if (!m && cmd.split(' ').length < 2) { hint.textContent = `Heard "${t}" (one word: ignored)`; return; }   // stray single words
   hint.textContent = `Heard "${t}": sending "${cmd}"`; sendCommand(cmd);
 }

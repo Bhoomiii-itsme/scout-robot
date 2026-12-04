@@ -9,12 +9,13 @@ Message field names live in ros_utils.py / _decision_to_msg (marked ADAPT).
 
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.node import Node
-from std_msgs.msg import Empty, String
+from std_msgs.msg import Bool, Empty, String
 from tf2_ros import Buffer, TransformListener
 
 from custom_msgs.msg import AgentDecision as AgentDecisionMsg
@@ -76,6 +77,10 @@ class DecisionNode(Node):
         self.create_subscription(String, "/agent_mode", self._on_mode, 10, callback_group=group)
         self.create_subscription(Empty, "/memory/clear", lambda _m: self.engine.clear_memory(), 10,
                                  callback_group=group)
+        # While the motors are locked (master lock, STOP, lost link) a goal cannot succeed: its failure is
+        # reported to the engine as CANCELED so the object is not marked "gave up" and no alert is raised.
+        self._release_t = -1e9
+        self.create_subscription(Bool, "/motion/release", self._on_release, 10, callback_group=group)
 
         self.get_logger().info(f"decision_node ready, mode={self.engine.mode.value}")
 
@@ -115,10 +120,18 @@ class DecisionNode(Node):
             return
         self._publish(decision)
 
+    def _on_release(self, msg: Bool) -> None:
+        if msg.data:
+            self._release_t = time.monotonic()
+
     def _on_nav_result(self, msg) -> None:
         try:
+            status = str(msg.status)
+            if not msg.success and time.monotonic() - self._release_t > 2.0:
+                self.get_logger().info(f"goal {status} while the motors are locked: counted as CANCELED")
+                status = "CANCELED"
             result = NavResult(
-                bool(msg.success), str(msg.status), stamped_to_pose2d(getattr(msg, "final_pose", None))
+                bool(msg.success), status, stamped_to_pose2d(getattr(msg, "final_pose", None))
             )
             decision = self.engine.process_nav_result(result, self._now_s())
         except Exception as exc:

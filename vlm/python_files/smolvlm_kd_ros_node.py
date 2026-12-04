@@ -165,23 +165,27 @@ class KdVlmNode(Node):
             self.K = (msg.k[0], msg.k[2])
 
     def place(self, x1, x2, dist):
-        """Map position of a box centre at distance dist, or None."""
+        """(frame, x, y) of a box centre at distance dist, or None. Uses memory_frame, else odom (the same
+        fallback object_memory uses, e.g. while RTAB-Map is down), so memory entries and checks agree."""
         if dist is None or self.K is None:
             return None
         fx, cx = self.K
         u = 0.5 * (x1 + x2)
         lx, ly = dist, -(u - cx) * dist / fx
-        try:
-            t = self.tf.lookup_transform(self.a.memory_frame, "camera_link", Time())
-        except Exception:
-            return None
-        q, tr = t.transform.rotation, t.transform.translation
-        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-        return tr.x + math.cos(yaw) * lx - math.sin(yaw) * ly, tr.y + math.sin(yaw) * lx + math.cos(yaw) * ly
+        for frame in dict.fromkeys((self.a.memory_frame, "odom")):
+            try:
+                t = self.tf.lookup_transform(frame, "camera_link", Time())
+            except Exception:
+                continue
+            q, tr = t.transform.rotation, t.transform.translation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            return frame, tr.x + math.cos(yaw) * lx - math.sin(yaw) * ly, tr.y + math.sin(yaw) * lx + math.cos(yaw) * ly
+        return None
 
-    def known(self, label, xy):
-        return any(o.get("label") == label.lower() and o.get("frame") == self.a.memory_frame
-                   and math.hypot(o["x"] - xy[0], o["y"] - xy[1]) <= self.a.known_radius for o in self.memory)
+    def known(self, label, where):
+        frame, x, y = where
+        return any(o.get("label") == label.lower() and o.get("frame") == frame
+                   and math.hypot(o["x"] - x, o["y"] - y) <= self.a.known_radius for o in self.memory)
 
     def on_rgb(self, msg):
         with self.lock:

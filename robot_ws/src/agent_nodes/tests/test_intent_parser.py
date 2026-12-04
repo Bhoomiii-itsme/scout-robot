@@ -26,6 +26,8 @@ P = IntentParser()
         ("STOP", "STOP"),
         ("", "UNKNOWN"),
         ("tell me a joke", "UNKNOWN"),
+        ("where is the person?", "WHERE"),
+        ("where did you see a bottle", "WHERE"),
     ],
 )
 def test_kinds(text, kind):
@@ -37,3 +39,4 @@ def test_details():
     assert P.parse("go to 2.0, 1.5").xy == (2.0, 1.5)
     assert P.parse("switch to autonomous mode").autonomous is True
     assert P.parse("switch to human monitoring mode").autonomous is False
+    assert P.parse("Where's the chair?").target == "chair"

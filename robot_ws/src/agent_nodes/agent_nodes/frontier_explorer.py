@@ -157,6 +157,11 @@ class FrontierExplorer(Node):
         self.recent: deque = deque(maxlen=6)          # recent goals (map frame): roam somewhere else
         self.create_subscription(Bool, "/explore/approved", self.on_approved, LATCHED)
         self.create_subscription(String, "/agent_mode", self.on_mode, 10)
+        # the real brakes: radio_link's /motion/release (False while the master lock is on, after STOP, or
+        # when the operator link is lost). No release (or silence > 1.5 s) = no exploring, no recovery moves.
+        self.motion_ok, self.motion_t = False, 0.0
+        self.create_subscription(Bool, "/motion/release", self.on_motion_release, 10)
+        self.create_timer(0.5, self.check_motion_release)
         self.create_subscription(Empty, "/map_reset", self.on_map_reset, 10)
         self.safety = "UNKNOWN"
         self.odom_yaw: Optional[float] = None
@@ -254,10 +259,22 @@ class FrontierExplorer(Node):
         self.released = bool(msg.data)
         self.update_active("operator " + ("released the brakes" if self.released else "stopped"))
 
+    def on_motion_release(self, msg: Bool) -> None:
+        self.motion_t = time.monotonic()
+        if bool(msg.data) != self.motion_ok:
+            self.motion_ok = bool(msg.data)
+            self.update_active("motors " + ("released" if self.motion_ok else "locked"))
+
+    def check_motion_release(self) -> None:
+        if self.motion_ok and time.monotonic() - self.motion_t > 1.5:
+            self.motion_ok = False
+            self.update_active("motion release silent")
+
     def update_active(self, why: str) -> None:
-        was, self.approved = self.approved, self.released and self.autonomous
+        was, self.approved = self.approved, self.released and self.autonomous and self.motion_ok
         if not self.approved:
-            self.set_state("waiting: " + ("switch to autonomous mode" if self.released else "brakes on"))
+            self.set_state("waiting: " + ("brakes on" if not self.released else "switch to autonomous mode"
+                                          if not self.autonomous else "motors locked (master lock or STOP)"))
         if was and not self.approved:
             self.get_logger().info(f"exploring paused ({why}): cancelling the goal")
             self.cancel()

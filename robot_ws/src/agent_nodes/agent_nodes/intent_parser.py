@@ -13,7 +13,7 @@ from typing import Callable, Optional, Tuple
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # NAVIGATE | PERCEIVE | STATUS | MODE | STOP | UNKNOWN
+    kind: str  # NAVIGATE | PERCEIVE | STATUS | WHERE | MODE | STOP | UNKNOWN
     target: Optional[str] = None  # object label for NAVIGATE
     xy: Optional[Tuple[float, float]] = None  # map coordinates for NAVIGATE
     autonomous: Optional[bool] = None  # for MODE: True=autonomous, False=human
@@ -33,6 +33,11 @@ _STATUS = re.compile(
 )
 _PERCEIVE = re.compile(
     r"\b(what do you see|what'?s (?:around|there|nearby)|scan|look around|take a look|describe|what is around)\b"
+)
+# "where is the person?", "where did you see a bottle", "where are the chairs" -> answered from memory
+_WHERE = re.compile(
+    r"\bwhere(?:'s| is| are| was| were| did you (?:see|find|last see)| have you seen)\s+(?:the |a |an |my |any )?"
+    r"([a-z][a-z ]*?)(?: (?:you saw|last seen|seen))?\s*\??$"
 )
 _NAV = re.compile(
     r"\b(?:go to|goto|go towards|move to|navigate to|head to|drive to|walk to|investigate|check out|check)\b\s*(.*)"
@@ -70,6 +75,9 @@ class IntentParser:
 
         if _STATUS.search(t):
             return Intent("STATUS")
+        w = _WHERE.search(t)
+        if w:
+            return Intent("WHERE", target=w.group(1).strip())
         if _PERCEIVE.search(t):
             return Intent("PERCEIVE")
 
