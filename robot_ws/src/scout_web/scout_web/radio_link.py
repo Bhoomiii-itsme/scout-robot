@@ -633,6 +633,20 @@ class RadioLink(Node):
                 if self.explore == 'Y':
                     self._set_explore('N')
             kind, moves = self.guard.classify(text)
+            if moves and kind == 'NAVIGATE' and self.guard.allow_motion:
+                # 5 Dec 2026: "go to the chair" also in HUMAN mode. Like the drive pad, a go-to releases the motors
+                # itself (master lock off only); query_node then sends it as an operator goal. The gate, the
+                # safety stops and STOP still apply. Questions never needed this: they are not motion.
+                if self.master:
+                    self.send('K no the master lock is on: type "master lock off" first')
+                    return
+                self.set_release(True, f'go to: {text[:40]}')
+                self.query_pub.publish(String(data=text))
+                self.get_logger().info(f'radio command -> /user_query: {text!r} ({kind}, motors released)')
+                self.send(f'K ok {kind.lower()}')
+                if self.safety.startswith('STOP'):
+                    self.send_text('R', 'Going there as soon as the safety stop clears: ' + self._why_locked() + '.')
+                return
             if moves:
                 reasons = self.guard.lock_reasons(self.gate, self.motors, time.monotonic() - self.motors_t)
                 if reasons:
