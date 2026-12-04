@@ -138,6 +138,7 @@ class FrontierExplorer(Node):
         p("recover_turn_speed", 0.7)
         p("recover_cooldown_s", 6.0)
         p("release_silence_s", 4.0)        # /motion/release silent this long = treat as locked (pause exploring)
+        p("blind_recover_s", 2.0)          # camera blind (no depth) this long -> back up + turn
         p("turn_weight_m", 0.5)            # frontier choice: 1 rad of turning counts like 0.5 m more distance
         p("sensor_stop_grace_s", 3.0)       # goal ended this soon after a camera/odom dropout: retry, no recovery
         p("recover_max", 4)                # this many recoveries in a row without progress -> pause and say so
@@ -181,6 +182,7 @@ class FrontierExplorer(Node):
         self.create_timer(0.5, self.check_motion_release)
         self.create_subscription(Empty, "/map_reset", self.on_map_reset, 10)
         self.safety = "UNKNOWN"
+        self.blind_since: Optional[float] = None   # when "camera blind" began (None = not blind)
         self.odom_yaw: Optional[float] = None
         self.odom_t = 0.0
         self.rec = None                 # recovery state: dict(phase, t0, side, turned, last_yaw)
@@ -351,6 +353,12 @@ class FrontierExplorer(Node):
 
     def on_safety(self, m: String) -> None:
         self.safety = m.data
+        # camera blind = no depth frames at all: a short dropout only pauses (below); a long one backs up + turns
+        if "camera blind" in m.data:
+            if self.blind_since is None:
+                self.blind_since = time.monotonic()
+        else:
+            self.blind_since = None
         # A short camera / odometry dropout makes goal_mux cancel the goal (reported as ABORTED). That is not
         # a wall: remember it so on_result neither blacklists the goal nor backs up + turns (4 Dec 2026: every
         # ~1 s depth blip under load did exactly that, and Scout circled the same spot instead of going ahead).
@@ -529,6 +537,12 @@ class FrontierExplorer(Node):
             return
         if self.safety.startswith("STOP") and ("floor" in self.safety or "obstacle" in self.safety):
             self.start_recovery("a floor drop" if "floor" in self.safety else "an obstacle")
+            return
+        # 5 Dec 2026: the camera stayed blind (no depth frames) for blind_recover_s with the motors released:
+        # back up a little and turn towards the side with more unexplored space (50/50 on a tie).
+        if self.blind_since is not None and time.monotonic() - self.blind_since >= float(self.g("blind_recover_s")):
+            self.blind_since = None                  # once per blind spell
+            self.start_recovery("a blind camera")
             return
         if time.monotonic() < self.paused_until:
             return
