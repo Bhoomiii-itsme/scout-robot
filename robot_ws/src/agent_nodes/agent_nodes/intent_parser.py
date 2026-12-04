@@ -31,8 +31,10 @@ _STATUS = re.compile(
     r"\b(observed|have you (?:seen|noticed)|seen so far|summar\w*|report|status|history|"
     r"what did you (?:see|find)|hazards?|dangers?|alerts?|anything wrong|is it safe)\b"
 )
+# "what do you observe / notice", "what can you see" (5 Dec 2026: "what do you observe" was not understood)
 _PERCEIVE = re.compile(
-    r"\b(what do you see|what'?s (?:around|there|nearby)|scan|look around|take a look|describe|what is around)\b"
+    r"\b(what (?:do|can|did) you (?:\w+ )?(?:see|observe|notice)|what'?s (?:around|there|nearby|in front)|"
+    r"scan|look around|take a look|describe|what is around)\b"
 )
 # "where is the person?", "where did you see a bottle", "where are the chairs" -> answered from memory
 _WHERE = re.compile(

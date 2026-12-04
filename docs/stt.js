@@ -38,10 +38,10 @@ STT.engines.vosk = {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
     const ac = new AudioContext();
     if (ac.state === 'suspended') { try { await ac.resume(); } catch (e) { /* ignore */ } }
-    const rec = new STT.voskModel.KaldiRecognizer(ac.sampleRate);
+    const rec = new STT.voskModel.KaldiRecognizer(ac.sampleRate, VOSK_GRAMMAR);
     let fin = '';
-    rec.on('result', (m) => { if (m.result.text) { fin = (fin + ' ' + m.result.text).trim(); STT.finalText = fin; $('cmdText').value = fin; $('cmdText').dataset.voice = '1'; } });
-    rec.on('partialresult', (m) => { if (m.result.partial) $('cmdText').value = (fin + ' ' + m.result.partial).trim(); $('cmdText').dataset.voice = '1'; });
+    rec.on('result', (m) => { const r = dropUnk(m.result.text || ''); if (r) { fin = (fin + ' ' + r).trim(); STT.finalText = fin; $('cmdText').value = fin; $('cmdText').dataset.voice = '1'; } });
+    rec.on('partialresult', (m) => { if (m.result.partial) $('cmdText').value = (fin + ' ' + dropUnk(m.result.partial)).trim(); $('cmdText').dataset.voice = '1'; });
     const src = ac.createMediaStreamSource(stream), node = ac.createScriptProcessor(4096, 1, 1);
     node.onaudioprocess = (ev) => { try { rec.acceptWaveform(ev.inputBuffer); } catch (e) { /* ignore */ } };
     src.connect(node); node.connect(ac.destination);
@@ -133,6 +133,20 @@ document.addEventListener('keyup', (e) => { if (e.code === 'Space' && !typing())
      "yes" / "no" alone           -> only while Scout's question card is showing
    Anything else is ignored, so normal talk in the room does not become a command. */
 const LISTEN = { on: false, audio: null, rec: null };
+// Command vocabulary (5 Dec 2026). With an open vocabulary the small offline model turned room talk into
+// "commands" ("java beach mammoth on accommodating"). Limited to these words (+ [unk] for anything else),
+// Vosk can only hear Scout's commands; a phrase that is mostly [unk] is ignored by always-on listening.
+const VOSK_WORDS = ('scout scott hey okay ok stop halt freeze cancel go to the a an my that this nearest move navigate head drive ' +
+  'walk check investigate towards toward forward forwards back backward backwards ahead straight reverse left right turn ' +
+  'what do you see can did observe notice describe look around scan take is are where any have seen hazards hazard ' +
+  'dangers alerts status report safe autonomous autonomy auto mode human manual monitoring control switch explore ' +
+  'exploring start continue yes no not yet please now door doors chair chairs person people table bed tv couch sofa ' +
+  'bottle cup laptop backpack bag suitcase plant window stairs wall kitchen sink toilet refrigerator book clock ' +
+  'keyboard phone mouse oven microwave bench dog cat ladder fire smoke there here me it zero one two three four five ' +
+  'six seven eight nine point minus and comma describe').split(' ');
+const VOSK_GRAMMAR = JSON.stringify([...new Set(VOSK_WORDS)].concat(['[unk]']));
+function unkShare(t) { const w = t.split(/\s+/).filter(Boolean); return w.length ? w.filter((x) => x === '[unk]').length / w.length : 1; }
+function dropUnk(t) { return t.replace(/\[unk\]/g, ' ').replace(/\s+/g, ' ').trim(); }
 // The model is fetched inside Vosk's Web Worker, which cannot resolve a relative URL (it 404s and the promise
 // never settles): give it the absolute URL, and stop waiting after 2 minutes.
 function loadVoskModel() {
@@ -151,9 +165,13 @@ async function listenStart() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
     const ac = new AudioContext();
     if (ac.state === 'suspended') { try { await ac.resume(); } catch (e) { /* ignore */ } }
-    const rec = new STT.voskModel.KaldiRecognizer(ac.sampleRate);
-    rec.on('result', (m) => { const t = (m.result.text || '').trim(); if (t) onHeard(t); });
-    rec.on('partialresult', (m) => { if (m.result.partial) hint.textContent = 'Hearing: "' + m.result.partial + '"'; });
+    const rec = new STT.voskModel.KaldiRecognizer(ac.sampleRate, VOSK_GRAMMAR);
+    rec.on('result', (m) => {
+      const raw = (m.result.text || '').trim(); if (!raw) return;
+      if (unkShare(raw) > 0.4) { hint.textContent = `Heard talk that is not a command: ignored`; return; }
+      const t = dropUnk(raw); if (t) onHeard(t);
+    });
+    rec.on('partialresult', (m) => { if (m.result.partial) hint.textContent = 'Hearing: "' + dropUnk(m.result.partial) + '"'; });
     const src = ac.createMediaStreamSource(stream), node = ac.createScriptProcessor(4096, 1, 1);
     node.onaudioprocess = (ev) => {
       const d = ev.inputBuffer.getChannelData(0); let sum = 0; for (let i = 0; i < d.length; i += 8) sum += d[i] * d[i];

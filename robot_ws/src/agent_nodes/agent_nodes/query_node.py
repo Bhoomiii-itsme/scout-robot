@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -220,23 +221,43 @@ class QueryNode(Node):
         if isinstance(data, list):
             self._long_memory = [o for o in data if isinstance(o, dict) and o.get("label")]
 
+    def _to_seen(self, o: dict, label: Optional[str] = None) -> Optional[_Seen]:
+        """One object_memory entry moved into this node's map_frame (None if its frame cannot be reached)."""
+        frame = o.get("frame") or self._map_frame
+        x, y = float(o.get("x", 0.0)), float(o.get("y", 0.0))
+        if frame != self._map_frame:
+            try:
+                t = self._tf_buffer.lookup_transform(self._map_frame, frame, Time())
+            except Exception:  # noqa: BLE001
+                return None
+            q, tr = t.transform.rotation, t.transform.translation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            x, y = tr.x + math.cos(yaw) * x - math.sin(yaw) * y, tr.y + math.sin(yaw) * x + math.cos(yaw) * y
+        return _Seen(label or o["label"], (x, y, 0.0), str(o.get("caption", "")), float(o.get("last_seen", 0.0)))
+
     def _find_long(self, label: str) -> Optional[_Seen]:
         """Latest remembered object of that class, moved into this node's map_frame (None if impossible)."""
         label = (label or "").lower().strip()
         matches = [o for o in self._long_memory if o["label"] == label] or [
             o for o in self._long_memory if label and (label in o["label"] or o["label"] in label)]
         for o in sorted(matches, key=lambda o: o.get("last_seen", 0), reverse=True):
-            frame = o.get("frame") or self._map_frame
-            x, y = float(o.get("x", 0.0)), float(o.get("y", 0.0))
-            if frame != self._map_frame:
-                try:
-                    t = self._tf_buffer.lookup_transform(self._map_frame, frame, Time())
-                except Exception:  # noqa: BLE001
-                    continue
-                q, tr = t.transform.rotation, t.transform.translation
-                yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-                x, y = tr.x + math.cos(yaw) * x - math.sin(yaw) * y, tr.y + math.sin(yaw) * x + math.cos(yaw) * y
-            return _Seen(o["label"], (x, y, 0.0), str(o.get("caption", "")), float(o.get("last_seen", 0.0)))
+            seen = self._to_seen(o)
+            if seen is not None:
+                return seen
+        return None
+
+    def _find_in_captions(self, label: str) -> Optional[_Seen]:
+        """Fallback for things YOLO cannot label (COCO has no door, window, stairs ...): the newest remembered
+        object whose VLM caption names it. The goal is that object's position, so only roughly the thing."""
+        label = (label or "").lower().strip()
+        if not label:
+            return None
+        word = re.compile(rf"\b{re.escape(label)}s?\b")
+        hits = [o for o in self._long_memory if word.search(str(o.get("caption", "")).lower())]
+        for o in sorted(hits, key=lambda o: o.get("last_seen", 0), reverse=True):
+            seen = self._to_seen(o, f"{label} (in the picture of the {o['label']}, position approximate)")
+            if seen is not None:
+                return seen
         return None
 
     def _clear_memory(self) -> None:
@@ -273,7 +294,7 @@ class QueryNode(Node):
         seen = None
         for cand in dict.fromkeys([label, label[:-1] if label.endswith("s") else label, label.split()[-1] if label else ""]):
             if cand:
-                seen = self._find_long(cand) or self._memory.find(cand)
+                seen = self._find_long(cand) or self._memory.find(cand) or self._find_in_captions(cand)
                 if seen is not None:
                     break
         if seen is None:
@@ -323,7 +344,8 @@ class QueryNode(Node):
             goal = Pose2D(x, y, math.atan2(y - pose.y, x - pose.x))
             name = f"({x:.1f}, {y:.1f})"
         else:
-            seen = self._memory.find(intent.target or "") or self._find_long(intent.target or "")
+            seen = (self._memory.find(intent.target or "") or self._find_long(intent.target or "")
+                    or self._find_in_captions(intent.target or ""))
             if seen is None:
                 self._reply(f"I haven't seen a {intent.target} yet. Ask me 'what do you see?' to scan first.")
                 return
