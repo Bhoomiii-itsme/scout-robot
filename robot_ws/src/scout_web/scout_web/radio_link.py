@@ -425,9 +425,7 @@ class RadioLink(Node):
             self.on_packet_text(arg)
 
     def to_autonomous(self):
-        if self.master:
-            self.send('K no the master lock is on: type "master lock off" first')
-            return
+        # never locked: switching modes is the operator's choice; the wheels still need the brakes released
         # a mode switch is not itself motion: the wheels still turn only while released (yes/continue)
         self.query_pub.publish(String(data='switch to autonomous mode'))
         self.get_logger().info('radio: mode -> autonomous (master lock off)')

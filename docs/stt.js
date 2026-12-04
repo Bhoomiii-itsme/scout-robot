@@ -34,9 +34,10 @@ STT.engines.vosk = {
   ok: () => !!STT.voskAvailable,
   async start() {
     if (!window.Vosk) await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'vosk/vosk.js'; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
-    if (!STT.voskModel) { $('pttHint').textContent = 'Loading offline voice model (first time only)…'; STT.voskModel = await Vosk.createModel('vosk/model.tar.gz'); }
+    if (!STT.voskModel) { $('pttHint').textContent = 'Loading offline voice model (first time only)…'; STT.voskModel = await loadVoskModel(); }
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
     const ac = new AudioContext();
+    if (ac.state === 'suspended') { try { await ac.resume(); } catch (e) { /* ignore */ } }
     const rec = new STT.voskModel.KaldiRecognizer(ac.sampleRate);
     let fin = '';
     rec.on('result', (m) => { if (m.result.text) { fin = (fin + ' ' + m.result.text).trim(); STT.finalText = fin; $('cmdText').value = fin; $('cmdText').dataset.voice = '1'; } });
@@ -133,6 +134,13 @@ document.addEventListener('keyup', (e) => { if (e.code === 'Space' && !typing())
      "yes" / "no" alone           -> only while Scout's question card is showing
    Anything else is ignored, so normal talk in the room does not become a command. */
 const LISTEN = { on: false, audio: null, rec: null };
+// The model is fetched inside Vosk's Web Worker, which cannot resolve a relative URL (it 404s and the promise
+// never settles): give it the absolute URL, and stop waiting after 2 minutes.
+function loadVoskModel() {
+  const url = new URL('vosk/model.tar.gz', document.baseURI).href;
+  return Promise.race([Vosk.createModel(url),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('the voice model did not load in 2 minutes (' + url + ')')), 120000))]);
+}
 const WAKE = /^(hey |ok |okay )?(scout|scott|scoot|scouts|skout|scald)\b[ ,.!]*/i;
 async function listenStart() {
   const hint = $('listenHint');
@@ -140,9 +148,10 @@ async function listenStart() {
   LISTEN.starting = true; listenUi('starting');
   try {
     if (!window.Vosk) await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'vosk/vosk.js'; s.onload = res; s.onerror = () => rej(new Error('vosk/vosk.js did not load')); document.head.appendChild(s); });
-    if (!STT.voskModel) { hint.textContent = 'Loading the offline voice model (first time: ~40 MB)…'; STT.voskModel = await Vosk.createModel('vosk/model.tar.gz'); }
+    if (!STT.voskModel) { hint.textContent = 'Loading the offline voice model (first time: ~40 MB)…'; STT.voskModel = await loadVoskModel(); }
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
     const ac = new AudioContext();
+    if (ac.state === 'suspended') { try { await ac.resume(); } catch (e) { /* ignore */ } }
     const rec = new STT.voskModel.KaldiRecognizer(ac.sampleRate);
     rec.on('result', (m) => { const t = (m.result.text || '').trim(); if (t) onHeard(t); });
     rec.on('partialresult', (m) => { if (m.result.partial) hint.textContent = 'Hearing: "' + m.result.partial + '"'; });

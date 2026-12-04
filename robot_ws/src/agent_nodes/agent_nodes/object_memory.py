@@ -59,7 +59,7 @@ class ObjectMemoryNode(Node):
         p("fallback_frame", "odom")
         p("camera_frame", "camera_link")
         p("merge_radius_m", 0.75)
-        p("max_objects", 200)
+        p("max_objects", 5)             # keep only the latest N objects (oldest dropped)
         self.g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.objects: List[Dict[str, Any]] = self.load()
         self.K: Optional[Tuple[float, float]] = None   # (fx, cx)
@@ -78,7 +78,9 @@ class ObjectMemoryNode(Node):
         try:
             with open(str(self.g("memory_file"))) as f:
                 data = json.load(f)
-            return data if isinstance(data, list) else []
+            if not isinstance(data, list):
+                return []
+            return sorted(data, key=lambda o: o.get("last_seen", 0))[-int(self.g("max_objects")):]
         except (OSError, ValueError):
             return []
 
@@ -147,6 +149,7 @@ class ObjectMemoryNode(Node):
             self.objects.append({"id": int(now * 1000) % 10**9, "label": c["label"], "frame": frame,
                                  "x": round(x, 3), "y": round(y, 3), "count": 1, "first_seen": now,
                                  "last_seen": now, "caption": c["text"]})
+            self.objects.sort(key=lambda o: o["last_seen"])
             self.objects = self.objects[-int(self.g("max_objects")):]
             self.get_logger().info(f"new object in memory: {c['label']} at ({x:.2f}, {y:.2f}) {frame}")
         self.save()

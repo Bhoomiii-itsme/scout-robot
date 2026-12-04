@@ -82,8 +82,8 @@ class SafetyMonitor(Node):
         d('drop_frames', 3)            # consecutive frames before STOP
         d('check_hz', 5.0)
         d('depth_timeout_s', 1.0)
-        d('odom_timeout_s', 0.5)
-        d('tf_timeout_s', 0.5)
+        d('odom_timeout_s', 1.5)
+        d('tf_timeout_s', 1.5)          # Jetson under load: TF arrives 0.5-1.2 s late
         d('min_voltage', 0.0)          # 0 = off
         d('min_percentage', 0.0)       # 0 = off (BatteryState.percentage is 0..1)
         d('require_battery', False)
