@@ -2,3 +2,6 @@
 depth_module.global_time_enabled: true
 rgb_camera.global_time_enabled: true
 motion_module.global_time_enabled: true
+# Accelerometer 100 Hz instead of 200 (4 Dec 2026, load cut). Do NOT turn off infra/confidence here:
+# on realsense-ros 4.54.1 that drops aligned depth to 1-2 Hz (tested 3 Dec 2026).
+accel_fps: 100
