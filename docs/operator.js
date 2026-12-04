@@ -29,6 +29,7 @@ function parseStatus(body) {
   for (const tok of t.slice(2)) {
     const k = tok[0], v = tok.slice(1);
     if (k === 'L') out.locked = v === '1';
+    else if (k === 'R') out.released = v === '1';
     else if (k === 'G') out.gate = { L: 'LOCKED', F: 'FORWARDING', S: 'STOPPED' }[v] || 'UNKNOWN';
     else if (k === 'F') out.safety = { O: 'OK', S: 'STOP' }[v] || 'UNKNOWN';
     else if (k === 'M') out.mode = { A: 'AUTONOMOUS', H: 'HUMAN MONITORING' }[v] || 'UNKNOWN';
@@ -255,8 +256,12 @@ const pill = (cls, t) => `<span class="pill ${cls}">${esc(t)}</span>`;
 function renderStatus() {
   const s = S.status; if (!s) return;
   const lb = $('lockBadge');
-  lb.textContent = s.locked ? 'MOTORS LOCKED' : 'MOTORS RELEASED'; lb.className = 'badge' + (s.locked ? '' : ' warn');
-  lb.title = s.locked ? 'Scout cannot drive' : 'Scout may drive. Press STOP or say "stop" to lock the motors.';
+  // L = full driving impossible; R = brakes released. A safety stop gives L1 R1: reverse and turns still move Scout.
+  const partly = s.locked && s.released === true;
+  lb.textContent = partly ? 'MOTORS: BACK / TURN ONLY' : s.locked ? 'MOTORS LOCKED' : 'MOTORS RELEASED';
+  lb.className = 'badge' + (s.locked && !partly ? '' : ' warn');
+  lb.title = partly ? 'Safety stop, but the brakes are released: Back, Left and Right still move Scout. Press STOP to lock.'
+    : s.locked ? 'Scout cannot drive' : 'Scout may drive. Press STOP or say "stop" to lock the motors.';
   const mb = $('masterBadge');
   mb.textContent = s.master === undefined ? 'MASTER ?' : s.master ? 'MASTER LOCK ON' : 'MASTER LOCK OFF';
   mb.className = 'badge' + (s.master === false ? ' soft' : '');
@@ -276,7 +281,8 @@ function renderStatus() {
     ['Speed', s.v !== undefined ? `${s.v.toFixed(2)} m/s` : '—'],
     ['Motion gate', pill(s.gate === 'FORWARDING' ? 'warn' : s.gate === 'UNKNOWN' ? 'off' : 'bad', s.gate || '?')],
     ['Master lock', s.master === undefined ? '?' : s.master ? pill('bad', 'ON: motors stay locked (type "master lock off")') : pill('ok', 'off: yes / continue release the motors')],
-    ['Motors', s.locked ? pill('bad', 'locked: Scout cannot drive') : pill('warn', 'released: Scout may drive (STOP locks)')],
+    ['Motors', partly ? pill('warn', 'safety stop: Back / Left / Right still move Scout (STOP locks)')
+      : s.locked ? pill('bad', 'locked: Scout cannot drive') : pill('warn', 'released: Scout may drive (STOP locks)')],
     ['Safety', pill(s.safety === 'OK' ? 'ok' : s.safety === 'STOP' ? 'bad' : 'off', s.safety || '?')],
     ['Mode', esc(s.mode || '?')],
     ['Exploring', pill(s.explore === 'APPROVED' ? (s.locked ? 'warn' : 'ok') : 'off',

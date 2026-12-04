@@ -11,7 +11,10 @@ everything before the '*', two hex digits) so corrupted or foreign packets are d
 Lines starting with '#' are the ESP32 bridge's own notices (#RSSI, #LINK, #PAIRED, ...), never commands.
 
   robot -> operator
-    S <seq> L<0|1> G<L|F|S|?> F<O|S|?> M<A|H|?> E<-|W|Y|N> B<0|1> P<x>,<y>,<yaw_deg> V<v>
+    S <seq> L<0|1> R<0|1> G<L|F|S|?> F<O|S|?> M<A|H|?> E<-|W|Y|N> B<0|1> P<x>,<y>,<yaw_deg> V<v>
+                      L1 = full speed driving impossible (gate not forwarding or base motors off)
+                      R1 = motors released (base motors on + operator release): even with L1 (a safety stop)
+                           the gate still lets REVERSE and TURNS through, so Scout CAN move
                       status (every status_period_s, and at once when lock/safety/explore changes)
                       E = explore question: - not ready yet, W waiting for the operator, Y approved, N not yet
                       (no map or network details: the map lives only on the separate map console, 4 Dec 2026)
@@ -194,6 +197,11 @@ class RadioLink(Node):
         """The real motor lock (status L): gate not forwarding or base motors not enabled."""
         return not (self.gate == 'FORWARDING' and self.motors is True and time.monotonic() - self.motors_t <= 3.0)
 
+    def _released(self) -> bool:
+        """Hard state of the brakes: base motors enabled (fresh) and the operator's release held. During a safety
+        stop _locked() is True but reverse / turns still reach the wheels, so the page must not say 'locked'."""
+        return self.motors is True and time.monotonic() - self.motors_t <= 3.0 and self.release_ok()
+
     def _why_locked(self) -> str:
         if self.safety.startswith('STOP'):
             why = self.safety.split(':', 1)[1].strip() if ':' in self.safety else self.safety
@@ -347,7 +355,7 @@ class RadioLink(Node):
     def _maybe_status(self):
         if not hasattr(self, 'seq'):
             return
-        key = (self._locked(), self.master, self.gate, self.safety[:4], self.explore)
+        key = (self._locked(), self._released(), self.master, self.gate, self.safety[:4], self.explore)
         if key != self.last_key:
             self.last_key = key
             self.send_status()
@@ -360,7 +368,7 @@ class RadioLink(Node):
         if self.pose:
             x, y, yaw, v = self.pose
             pos = f' P{x:.2f},{y:.2f},{yaw:.0f} V{v:.2f}'
-        self.send(f'S {self.seq} L{1 if self._locked() else 0} G{g} F{f} M{self.mode} E{self.explore} B{1 if self.master else 0}{pos}',
+        self.send(f'S {self.seq} L{1 if self._locked() else 0} R{1 if self._released() else 0} G{g} F{f} M{self.mode} E{self.explore} B{1 if self.master else 0}{pos}',
                   front=True)
 
     # ---------------------------------------------------------- operator input
