@@ -6,15 +6,28 @@
   checksum = XOR of every character before the '*', written as 2 uppercase hex digits:
      Jetson -> ESP32 :  v,<left_mps>,<right_mps>*XX
      ESP32 -> Jetson :  e,<micros>,<lr>,<rf>,<rr>*XX      (50 Hz, cumulative signed ticks, + = forward)
+                        c,<flags>*XX                       (10 Hz, cliff sensors, see below; 5 Dec 2026)
 
   Control: per-side feed-forward + PI speed loop (same law as esp32_tuning.ino), 50 Hz.
   Left speed = LR encoder only (LF encoder is dead). Right speed = mean(RF, RR).
   The LF motor gets the same PWM as LR. Motors stop 500 ms after the last valid command.
   USB serial (115200) prints a debug line at 5 Hz.
+
+  CLIFF SENSORS (5 Dec 2026): two digital IR floor detectors at the front corners, pointing straight down
+  (Sharp GP2Y0D810Z0F, 10 cm, or GP2Y0D805Z0F, 5 cm, on Pololu carriers), output LOW while they see the floor.
+  Mount them so the floor is well inside their range (e.g. 3-6 cm below the 10 cm one).
+    left  -> GPIO17, right -> GPIO19 (free pins, no boot strapping), VIN 5 V, GND.
+  A pin that never reads "floor" in the first CLIFF_DETECT_MS after boot counts as NOT FITTED and is ignored,
+  so the robot runs exactly as before until the sensors are wired. A fitted sensor that reads "no floor" for
+  CLIFF_DEBOUNCE loop ticks (2 x 20 ms) blocks every FORWARD wheel target here, on the ESP32, whatever the
+  Jetson sends; reversing is still allowed so Scout can back away. Cleared after the floor is seen again
+  for CLIFF_CLEAR_MS. Reported as c,<flags>: bit0 left cliff, bit1 right cliff, bit2 left fitted,
+  bit3 right fitted (the Jetson's base_controller publishes it; the safety monitor turns it into a STOP).
 */
 #include <Arduino.h>
 
 struct Side { float integ = 0, meas = 0; };   // must be above all functions (Arduino prototype generation)
+struct Cliff { int pin; bool fitted = false; bool cliff = false; int bad = 0; uint32_t floorSince = 0; };  // same
 
 // ================= FINAL TUNED VALUES =================
 #define DIR_SIGN_L   -1
@@ -42,6 +55,14 @@ const int RR_A = 36, RR_B = 39;
 const int JETSON_RX = 13;          // ESP32 RX  <- Jetson pin 8
 const int JETSON_TX = 14;          // ESP32 TX  -> Jetson pin 10
 
+// ---------------- cliff sensors ----------------
+#define CLIFF_ENABLE   1           // 0 = ignore the cliff pins completely
+const int CLIFF_L = 17, CLIFF_R = 19;
+const int CLIFF_FLOOR_LEVEL = LOW;               // pin level while the sensor sees the floor
+const uint32_t CLIFF_DETECT_MS = 3000;           // a pin never at floor level in this time = not fitted
+const int      CLIFF_DEBOUNCE  = 2;              // loop ticks (20 ms each) of "no floor" before blocking
+const uint32_t CLIFF_CLEAR_MS  = 300;            // floor seen this long again before forward is allowed
+
 // ---------------- constants ----------------
 const int   PWM_FREQ = 20000;
 const int   PWM_BITS = 8;
@@ -65,6 +86,8 @@ long prevLR = 0, prevRF = 0, prevRR = 0;
 int pwmL = 0, pwmR = 0;
 bool stalled = false;
 uint32_t stallSince = 0;
+Cliff cliffL{CLIFF_L}, cliffR{CLIFF_R};
+uint32_t bootMs = 0;
 
 // ---------------- motors ----------------
 void driveSide(bool left, int pwm) {
@@ -127,6 +150,33 @@ void sendEncoders(long lr, long rf, long rr) {
   Serial1.printf("%s*%02X\n", buf, xorCS(buf, n));
 }
 
+// ---------------- cliff sensors ----------------
+void updateCliff(Cliff &c, uint32_t now) {
+  bool floorSeen = digitalRead(c.pin) == CLIFF_FLOOR_LEVEL;
+  if (!c.fitted) {                                   // detection window: one floor reading = fitted
+    if (floorSeen && now - bootMs <= CLIFF_DETECT_MS) c.fitted = true;
+    return;
+  }
+  if (floorSeen) {
+    c.bad = 0;
+    if (!c.floorSince) c.floorSince = now;
+    if (c.cliff && now - c.floorSince >= CLIFF_CLEAR_MS) c.cliff = false;
+  } else {
+    c.floorSince = 0;
+    if (++c.bad >= CLIFF_DEBOUNCE) c.cliff = true;
+  }
+}
+
+int cliffFlags() {
+  return (cliffL.cliff ? 1 : 0) | (cliffR.cliff ? 2 : 0) | (cliffL.fitted ? 4 : 0) | (cliffR.fitted ? 8 : 0);
+}
+
+void sendCliff() {
+  char buf[16];
+  int n = snprintf(buf, sizeof(buf), "c,%d", cliffFlags());
+  Serial1.printf("%s*%02X\n", buf, xorCS(buf, n));
+}
+
 // ---------------- setup / loop ----------------
 void setup() {
   Serial.begin(115200);
@@ -142,8 +192,10 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(LR_A), isrLR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(RF_A), isrRF, CHANGE);
   attachInterrupt(digitalPinToInterrupt(RR_A), isrRR, CHANGE);
+  pinMode(CLIFF_L, INPUT_PULLUP); pinMode(CLIFF_R, INPUT_PULLUP);   // unfitted pins read HIGH = "no floor"
+  bootMs = millis();
   lastCmdMs = millis();
-  Serial.println("scout base firmware ready");
+  Serial.println("scout base firmware ready (cliff sensors on GPIO17/19 if fitted)");
 }
 
 void loop() {
@@ -172,6 +224,19 @@ void loop() {
   bool timedOut = (millis() - lastCmdMs) > CMD_TIMEOUT_MS;
   float tl = timedOut ? 0 : tgtL, tr = timedOut ? 0 : tgtR;
 
+  // --- cliff sensors: no forward wheel motion while a fitted sensor sees no floor ---
+#if CLIFF_ENABLE
+  static uint8_t cliffTick = 0;
+  uint32_t nowMs = millis();
+  updateCliff(cliffL, nowMs);
+  updateCliff(cliffR, nowMs);
+  if (cliffL.cliff || cliffR.cliff) {
+    if (tl > 0) tl = 0;
+    if (tr > 0) tr = 0;
+  }
+  if (++cliffTick >= 5) { cliffTick = 0; sendCliff(); }      // 10 Hz
+#endif
+
   // --- stall / runaway protection: full PWM but not moving ---
   bool pushing = (abs(pwmL) >= 250 && fabsf(L.meas) < 0.01f) || (abs(pwmR) >= 250 && fabsf(R.meas) < 0.01f);
   if (pushing) { if (!stallSince) stallSince = millis(); if (millis() - stallSince > STALL_MS) stalled = true; }
@@ -190,7 +255,7 @@ void loop() {
   // --- USB debug (5 Hz) ---
   if (millis() - dbgMs >= 200) {
     dbgMs = millis();
-    Serial.printf("tgt %.3f %.3f | meas %.3f %.3f | pwm %d %d%s%s\n", tl, tr, L.meas, R.meas, pwmL, pwmR,
-                  timedOut ? " [timeout]" : "", stalled ? " [STALL]" : "");
+    Serial.printf("tgt %.3f %.3f | meas %.3f %.3f | pwm %d %d | cliff %d%s%s\n", tl, tr, L.meas, R.meas, pwmL,
+                  pwmR, cliffFlags(), timedOut ? " [timeout]" : "", stalled ? " [STALL]" : "");
   }
 }

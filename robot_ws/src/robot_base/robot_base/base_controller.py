@@ -15,6 +15,11 @@
 - OPERATOR RELEASE (require_release:=true): motors_enabled:=true only ARMS the wheels; they
   turn only while /motion/release is True and fresh (radio_link: yes to "Start exploring" /
   "Continue" = True, STOP = False, silent for release_timeout = locked).
+- CLIFF SENSORS (5 Dec 2026): firmware scout_base sends c,<flags>*XX at 10 Hz (bit0 left cliff, bit1 right
+  cliff, bit2 left fitted, bit3 right fitted). Published on base_controller/cliff (String, on change and
+  every 1 s): "none fitted" | "ok" | "cliff left" | "cliff right" | "cliff both". The ESP32 itself already
+  blocks forward motion at a cliff; the safety monitor turns it into a STOP so Nav2 / the explorer react.
+  Older firmware sends no c lines: nothing is published.
 """
 import math
 import time
@@ -25,7 +30,7 @@ from geometry_msgs.msg import Quaternion, Twist, TransformStamped
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from sensor_msgs.msg import JointState
 from tf2_ros import TransformBroadcaster
 
@@ -43,6 +48,19 @@ def yaw_to_quaternion(yaw: float) -> Quaternion:
     q.w = math.cos(yaw / 2.0)
     return q
 
+
+
+def cliff_text(flags: int) -> str:
+    """c,<flags> from the scout_base firmware -> the base_controller/cliff text."""
+    fitted_l, fitted_r = bool(flags & 4), bool(flags & 8)
+    if not (fitted_l or fitted_r):
+        return 'none fitted'
+    left, right = bool(flags & 1), bool(flags & 2)
+    if left and right:
+        return 'cliff both'
+    if left or right:
+        return 'cliff left' if left else 'cliff right'
+    return 'ok'
 
 class BaseController(Node):
     def __init__(self):
@@ -122,6 +140,8 @@ class BaseController(Node):
             Twist, self.get_parameter('cmd_vel_topic').value, self.cmd_vel_cb, 10)
         # latched-style status so other nodes / check scripts can see the lock state
         self.lock_pub = self.create_publisher(Bool, 'base_controller/motors_enabled', 1)
+        self.cliff_pub = self.create_publisher(String, 'base_controller/cliff', 10)
+        self.cliff_text, self.cliff_sent = None, 0.0
         if self.require_release:
             self.create_subscription(Bool, self.get_parameter('release_topic').value, self.on_release, 10)
 
@@ -226,6 +246,9 @@ class BaseController(Node):
                 self.bad_packets += 1
                 return
             parts = payload.decode('ascii').split(',')
+            if parts[0] == 'c' and len(parts) == 2:
+                self.on_cliff(int(parts[1]))
+                return
             if parts[0] != 'e' or len(parts) != 5:
                 return
             us, lr, rf, rr = (int(p) for p in parts[1:])
@@ -233,6 +256,15 @@ class BaseController(Node):
             self.bad_packets += 1
             return
         self.process_ticks(us, lr, rf, rr)
+
+    def on_cliff(self, flags: int):
+        text = cliff_text(flags)
+        now = time.monotonic()
+        if text != self.cliff_text or now - self.cliff_sent >= 1.0:
+            if text != self.cliff_text and text.startswith('cliff'):
+                self.get_logger().warn(f'CLIFF SENSOR: {text} (the ESP32 blocks forward motion)')
+            self.cliff_text, self.cliff_sent = text, now
+            self.cliff_pub.publish(String(data=text))
 
     # ---------------- commands ----------------
     def cmd_vel_cb(self, msg: Twist):
