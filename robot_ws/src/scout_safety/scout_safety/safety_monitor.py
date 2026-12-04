@@ -15,6 +15,11 @@ Checks (each can be switched off with its parameter)
                                drop_frames consecutive frames. Optionally also when almost no pixel
                                returns (invalid_is_drop; L515 returns 0 over a void, but also on
                                some black/shiny floors -> errs on the safe side).
+  close obstacle (near_check, on even with floor_check off; 5 Dec 2026)  The image straight ahead, as wide
+                               as the robot, from lens height UP (overhangs such as a bed frame count): anything
+                               nearer than near_stop_m, or mostly no return there (the L515 measures nothing
+                               closer than ~0.25 m, so a board right in front blanks the view) -> STOP after
+                               near_frames frames. The reason says "obstacle", so the explorer backs up and turns.
   blind camera (depth_timeout_s) no depth image -> the floor cannot be checked -> STOP.
   localisation (odom_timeout_s, tf_timeout_s) /odometry/filtered silent, or odom->base_link TF stale.
   battery      (min_voltage / min_percentage) only if a sensor_msgs/BatteryState arrives on
@@ -83,6 +88,23 @@ def floor_drop_metrics(depth_m, fx, fy, cx, cy, cam_h, half_width, z_min, z_max,
     return drop / n, invalid / n, n
 
 
+
+def near_obstacle_metrics(depth_m, fx, cx, cy, half_width, near_m, rows_below=40, step=2):
+    """Return (near_fraction, valid_fraction, n) over the region straight ahead, from the top of the image down to
+    rows_below pixels under the optical centre (lens height and above: no floor there within near_m), as wide as
+    the robot (+3 cm a side) would look at near_m. depth_m: HxW metres, 0 = no return."""
+    h, w = depth_m.shape
+    half_px = int(round(fx * (half_width + 0.03) / max(near_m, 0.1)))
+    c0, c1 = max(0, int(cx) - half_px), min(w, int(cx) + half_px)
+    r1 = min(h, int(cy) + rows_below)
+    region = depth_m[0:r1:step, c0:c1:step]
+    n = int(region.size)
+    if n == 0:
+        return 0.0, 0.0, 0
+    valid = region > 0
+    near = valid & (region < near_m)
+    return float(np.count_nonzero(near)) / n, float(np.count_nonzero(valid)) / n, n
+
 class SafetyMonitor(Node):
     def __init__(self):
         super().__init__('safety_monitor')
@@ -107,6 +129,11 @@ class SafetyMonitor(Node):
         d('invalid_fraction', 0.85)
         d('drop_frames', 3)            # consecutive frames before STOP
         d('check_hz', 5.0)
+        d('near_check', True)          # close-obstacle stop (independent of floor_check)
+        d('near_stop_m', 0.40)         # m from the lens: nearer than this straight ahead = STOP
+        d('near_fraction', 0.05)       # share of the region nearer than near_stop_m
+        d('near_min_valid', 0.25)      # less valid depth than this share there = something too close to measure
+        d('near_frames', 2)            # consecutive checks (5 Hz) before STOP: ~0.4 s, ~6 cm at 0.15 m/s
         d('depth_timeout_s', 1.0)
         d('odom_timeout_s', 1.5)
         d('tf_timeout_s', 1.5)          # Jetson under load: TF arrives 0.5-1.2 s late
@@ -118,7 +145,8 @@ class SafetyMonitor(Node):
                                     'floor_z_max', 'drop_ratio', 'drop_fraction', 'invalid_is_drop',
                                     'invalid_fraction', 'drop_frames', 'check_hz', 'depth_timeout_s',
                                     'odom_timeout_s', 'tf_timeout_s', 'min_voltage', 'min_percentage',
-                                    'require_battery', 'odom_frame', 'base_frame', 'camera_pitch_deg')}
+                                    'require_battery', 'odom_frame', 'base_frame', 'camera_pitch_deg',
+                                    'near_check', 'near_stop_m', 'near_fraction', 'near_min_valid', 'near_frames')}
         self.pitch_up = None     # radians, + = nose up, from TF once available (fixed joint: read once)
 
         self.K = None
@@ -127,6 +155,8 @@ class SafetyMonitor(Node):
         self.drop_count = 0
         self.floor_reason = ''
         self.floor_metrics = (0.0, 0.0, 0)
+        self.near_count = 0
+        self.near_reason = ''
         self.last_odom = None
         self.battery = None   # (time, voltage, percentage)
 
@@ -160,7 +190,7 @@ class SafetyMonitor(Node):
     def on_depth(self, msg):
         now = time.monotonic()
         self.last_depth = now
-        if not self.p['floor_check'] or self.K is None:
+        if not (self.p['floor_check'] or self.p['near_check']) or self.K is None:
             return
         if now - self.last_depth_check < 1.0 / max(self.p['check_hz'], 0.1):
             return
@@ -176,6 +206,11 @@ class SafetyMonitor(Node):
             depth = np.frombuffer(msg.data, dtype=dt).reshape(msg.height, msg.step // 2)[:, :msg.width]
             depth = depth.astype(np.float32) * 0.001
         fx, fy, cx, cy = self.K
+        if self.p['near_check']:
+            self.check_near(depth, fx, cx, cy)
+        if not self.p['floor_check']:
+            self.floor_reason = ''
+            return
         drop, invalid, n = floor_drop_metrics(depth, fx, fy, cx, cy, self.p['camera_height'],
                                               self.p['robot_half_width'], self.p['floor_z_min'],
                                               self.p['floor_z_max'], self.p['drop_ratio'],
@@ -200,6 +235,21 @@ class SafetyMonitor(Node):
                 self.floor_reason = 'floor drop ahead (no depth return where the floor should be)'
         else:
             self.floor_reason = ''
+
+    def check_near(self, depth, fx, cx, cy):
+        near, valid, n = near_obstacle_metrics(depth, fx, cx, cy, self.p['robot_half_width'], self.p['near_stop_m'])
+        blind = n > 0 and valid < self.p['near_min_valid']
+        close = n > 0 and near >= self.p['near_fraction']
+        self.near_count = self.near_count + 1 if (blind or close) else 0
+        if self.near_count >= self.p['near_frames']:
+            # stable texts (status changes only when the reason does); both say "obstacle" for the explorer
+            reason = ('obstacle close ahead (too near for the camera to measure)' if blind
+                      else f'obstacle close ahead (nearer than {self.p["near_stop_m"]:.2f} m)')
+            if reason != self.near_reason:
+                self.get_logger().warn(f'{reason}: {100 * near:.0f}% near, {100 * valid:.0f}% valid')
+            self.near_reason = reason
+        else:
+            self.near_reason = ''
 
     def camera_pitch(self, frame):
         """Camera tilt in radians (+ = nose up): the optical axis (z of the depth frame) seen from base_link."""
@@ -240,8 +290,11 @@ class SafetyMonitor(Node):
             r.append(f'camera blind (no depth for {now - self.last_depth:.1f}s)')
         elif self.p['floor_check'] and self.K is None:
             r.append('waiting for camera_info')
-        elif self.floor_reason:
-            r.append(self.floor_reason)
+        else:
+            if self.floor_reason:
+                r.append(self.floor_reason)
+            if self.near_reason:
+                r.append(self.near_reason)
         if self.last_odom is None:
             r.append('waiting for odometry')
         elif now - self.last_odom > self.p['odom_timeout_s']:
