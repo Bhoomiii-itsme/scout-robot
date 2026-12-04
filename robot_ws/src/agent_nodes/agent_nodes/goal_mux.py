@@ -82,6 +82,9 @@ class GoalMux(Node):
                 callback_group=cb,
             )
         self._state_pub = self.create_publisher(String, "goal_mux/active", 10)
+        # 5 Dec 2026: the replaced goal's caller only sees ABORTED (it did not ask to cancel), which the explorer
+        # took for "a wall" and backed up + turned. This names whose goal was replaced, so callers can tell.
+        self._preempt_pub = self.create_publisher(String, "goal_mux/preempted", 10)
         self._state = "idle"
         # repeated every second: cmd_vel_gate lets Nav2's velocities through only while a goal is active
         self.create_timer(1.0, lambda: self._state_pub.publish(String(data=self._state)))
@@ -157,6 +160,7 @@ class GoalMux(Node):
         if old is not None:
             self.get_logger().info(f"{source} goal preempts {old.source} goal")
             old.preempted = True
+            self._preempt_pub.publish(String(data=old.source))
             self._cancel_nav(old)
             old.done.wait(timeout=5.0)
         self._publish_state(f"{source}")

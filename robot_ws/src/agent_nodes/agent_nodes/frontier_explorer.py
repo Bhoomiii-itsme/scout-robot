@@ -164,6 +164,7 @@ class FrontierExplorer(Node):
         self.client = ActionClient(self, NavigateToPose, "/explore/navigate_to_pose")
         self.reply = self.create_publisher(String, "/user_response", 10)
         self.state_pub = self.create_publisher(String, "/explore/status", LATCHED)
+        self.create_subscription(String, "/goal_mux/preempted", self.on_preempted, 10)
         self.create_subscription(OccupancyGrid, g("map_topic"), self.on_map, LATCHED)
         # RTAB-Map publishes /map only when the map changes (robot moving), so a standing robot may never
         # send one: ask for it with /rtabmap/get_map when it is missing or old.
@@ -190,6 +191,7 @@ class FrontierExplorer(Node):
         self.rec_count = 0
         self.cmd_pub = self.create_publisher(Twist, str(g("cmd_topic")), 10)
         self.sensor_stop_t = -1e9       # last time safety stopped for a sensor dropout (camera blind / no odom)
+        self.preempted_t = -1e9         # last time goal_mux replaced our goal with a higher-priority one
         self.create_subscription(String, "/safety/status", self.on_safety, LATCHED)
         self.create_subscription(Odometry, "/odometry/filtered", self.on_odom, 10)
         self.create_timer(0.1, self.recover_tick)
@@ -622,12 +624,19 @@ class FrontierExplorer(Node):
             self.goal_handle, self.goal_t = h, time.monotonic()
         h.get_result_async().add_done_callback(lambda f, h=h: self.on_result(h, f))
 
+    def on_preempted(self, m: String) -> None:
+        if m.data.strip() == "explore":
+            self.preempted_t = time.monotonic()
+
     def on_result(self, h, fut) -> None:
         status = fut.result().status
         with self.lock:
             if self.goal_handle is h:
                 self.goal_handle = None
-        if status != GoalStatus.STATUS_SUCCEEDED and self.approved \
+        if status != GoalStatus.STATUS_SUCCEEDED and time.monotonic() - self.preempted_t < 3.0:
+            # replaced by an operator / agent goal (5 Dec 2026): not a wall, no blacklist, no back-up
+            self.get_logger().info("explore goal replaced by a higher-priority goal: not a wall, will try it again")
+        elif status != GoalStatus.STATUS_SUCCEEDED and self.approved \
                 and time.monotonic() - self.sensor_stop_t < float(self.g("sensor_stop_grace_s")):
             self.get_logger().info(f"explore goal interrupted by a sensor dropout ({self.safety[:60]}): "
                                    "not a wall, will try it again")

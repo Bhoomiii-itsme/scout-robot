@@ -50,3 +50,31 @@ def test_much_bigger_frontier_behind_still_wins():
 
 def test_zero_weight_is_the_old_score():
     assert fe.frontier_score(20, 1.5, 2.0, 0.0) == 20 / (1.0 + 1.5)
+
+
+def _explorer_stub():
+    """A FrontierExplorer without ROS: only what on_result / on_preempted touch."""
+    import threading
+    from types import SimpleNamespace as NS
+    ex = fe.FrontierExplorer.__new__(fe.FrontierExplorer)
+    ex.lock = threading.Lock(); ex.goal_handle = "h"; ex.approved = True; ex.goal_xy_map = (1.0, 2.0)
+    ex.blacklist = []; ex.sensor_stop_t = -1e9; ex.preempted_t = -1e9; ex.safety = "OK"; ex.rec_count = 0
+    ex.recoveries = []
+    ex.start_recovery = lambda why: ex.recoveries.append(why)
+    ex.get_logger = lambda: NS(info=lambda *a, **k: None, warn=lambda *a, **k: None)
+    ex.g = lambda name: {"sensor_stop_grace_s": 3.0}[name]
+    return ex, NS
+
+
+def test_goal_replaced_by_agent_is_not_a_wall():
+    ex, NS = _explorer_stub()
+    ex.on_preempted(NS(data="explore"))
+    ex.on_result("h", NS(result=lambda: NS(status=fe.GoalStatus.STATUS_ABORTED)))
+    assert ex.recoveries == [] and ex.blacklist == []
+
+
+def test_real_nav2_abort_is_still_a_wall():
+    ex, NS = _explorer_stub()
+    ex.on_preempted(NS(data="agent"))                       # someone else's goal was replaced, not ours
+    ex.on_result("h", NS(result=lambda: NS(status=fe.GoalStatus.STATUS_ABORTED)))
+    assert ex.recoveries == ["a wall"] and ex.blacklist == [(1.0, 2.0)]
