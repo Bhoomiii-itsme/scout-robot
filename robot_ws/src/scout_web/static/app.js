@@ -4,6 +4,10 @@ const $ = (id) => document.getElementById(id);
 const S = { state: {}, pin: localStorage.getItem('scoutPin') || '', mapImg: null, mapVer: -1,
   mapLoading: false, lastMapFetch: 0, trail: [], view: { s: 0, x: 0, y: 0 }, follow: true, fitted: false };
 
+// /map shows only the map; the console page (/) only links to it and never downloads map images (keeps it quick)
+const MAP_PAGE = /^\/map(\.html)?$/.test(location.pathname);
+if (MAP_PAGE) { document.body.classList.add('maponly'); document.title = 'Scout map'; }
+
 const fmtT = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -204,6 +208,7 @@ function heightTicks(max) {
 }
 const cv = $('map'), ctx = cv.getContext('2d');
 function loadMap(ver) {
+  if (!MAP_PAGE) return;
   S.mapLoading = true; S.lastMapFetch = Date.now();
   const img = new Image();
   img.onload = () => { S.mapImg = img; S.mapVer = ver; S.mapLoading = false; if (!S.fitted) fitMap(); drawMap(); };
@@ -226,6 +231,7 @@ function fitMap() {
   S.view.x = m.ox + W / 2; S.view.y = m.oy + H / 2; S.fitted = true;
 }
 function drawMap() {
+  if (!MAP_PAGE) return;
   const d = sizeCanvas();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#C4BA98'; ctx.fillRect(0, 0, cv.width, cv.height);   // = unknown colour of the map PNG

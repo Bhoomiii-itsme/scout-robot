@@ -248,3 +248,13 @@ a.ghost { text-decoration: none; display: inline-block; }
 .drivepad { display: grid; grid-template-columns: repeat(3, minmax(90px, 130px)); gap: 6px; justify-content: center; margin: 10px 0 2px; }
 .drivepad button { padding: 8px 6px; }
 .drivepad .stop.small { font-size: .95rem; padding: 8px 6px; }
+
+/* map on its own page (/map); the console page shows a link instead (4 Dec 2026) */
+.maplink { grid-area: map; }
+.btnlink { display: inline-block; padding: 6px 12px; border-radius: 8px; text-decoration: none; font-weight: 600; }
+.maplink .btnlink { background: var(--olive, #556b2f); color: #fff; }
+body:not(.maponly) .mapcard { display: none; }
+body.maponly .maplink, body.maponly main > section:not(.mapcard) { display: none; }
+body.maponly .grid, body.maponly.viewonly .grid { grid-template-columns: 1fr; grid-template-areas: "map"; }
+body.maponly .mapwrap { height: calc(100vh - 190px); }
+body:not(.maponly) .backlink { display: none; }

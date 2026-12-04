@@ -26,6 +26,10 @@
 <div class="notice" id="notice" hidden></div>
 
 <main class="grid">
+  <section class="card maplink">
+    <div class="cardhead"><h2>Map</h2><a class="btnlink" href="/map" target="_blank" rel="noopener">Open the map ↗</a></div>
+    <p class="muted small">The map has its own page so this one stays quick. To reset the map, use Reset map on the operator site.</p>
+  </section>
   <section class="card mapcard">
     <div class="cardhead">
       <h2>Map <span class="tag">testing</span></h2>
@@ -38,6 +42,7 @@
         </span>
         <button class="ghost" id="followBtn" aria-pressed="true">Follow robot</button>
         <button class="ghost" id="fitBtn">Fit</button>
+        <a class="ghost btnlink backlink" href="/">← Console</a>
       </div>
     </div>
     <div class="mapwrap"><canvas id="map"></canvas><div class="maphover" id="mapHover"></div></div>

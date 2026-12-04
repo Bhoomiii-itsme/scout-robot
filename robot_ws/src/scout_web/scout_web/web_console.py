@@ -66,6 +66,22 @@ except Exception:  # pragma: no cover - page still works without map/camera imag
 
 from scout_web.command_filter import MotionGuard, clean_text
 
+
+def _finite(o):
+    """NaN/inf -> None, recursively. Python's json writes NaN, which browsers' JSON.parse rejects: one NaN
+    (e.g. a detection with conf=NaN) made every 'state' event fail, so the page showed no map and no status."""
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    return o
+
+
+def jdump(o) -> str:
+    return json.dumps(_finite(json.loads(json.dumps(o, default=str))), allow_nan=False)
+
 try:
     from custom_msgs.msg import Alert as AlertMsg
     from custom_msgs.msg import NavResult as NavResultMsg
@@ -674,7 +690,7 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
                 self.wfile.write(body)
 
         def _json(self, code: int, obj: Any) -> None:
-            self._send(code, json.dumps(obj).encode(), 'application/json')
+            self._send(code, jdump(obj).encode(), 'application/json')
 
         def do_OPTIONS(self):  # noqa: N802
             # CORS / Local-Network-Access preflight from the operator site (GitHub Pages): read-only paths only
@@ -714,7 +730,7 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
             if path == '/api/state':
                 hub.last_client_activity = time.monotonic()   # the operator site polls this instead of /events
                 return self._json(200, hub.snapshot())
-            if path == '/':
+            if path in ('/', '/map', '/map.html'):   # /map = the same page in map-only mode (app.js)
                 path = '/index.html'
             full = os.path.realpath(os.path.join(static_dir, path.lstrip('/')))
             if not full.startswith(os.path.realpath(static_dir) + os.sep) or not os.path.isfile(full):
@@ -780,7 +796,7 @@ def make_handler(node: WebConsole, hub: Hub, static_dir: str):
                 hub.drop_client(cid)
 
         def _sse(self, kind: str, data: Any) -> None:
-            self.wfile.write(f'event: {kind}\ndata: {json.dumps(data, default=str)}\n\n'.encode())
+            self.wfile.write(f'event: {kind}\ndata: {jdump(data)}\n\n'.encode())
             self.wfile.flush()
 
     return Handler
