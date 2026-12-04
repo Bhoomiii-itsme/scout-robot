@@ -12,14 +12,37 @@ up)
   [ -n "$(pgrep -f 'ros2 launch')" ] && { echo "already running:"; pgrep -af 'ros2 launch'; exit 1; }
   # a second rtabmap opening rtabmap.db while the old one still saves corrupts it ("database disk image is malformed")
   [ -n "$(pgrep -f 'lib/rtabmap_slam/rtabmap')" ] && { echo "rtabmap still running (saving its database?) - wait, then retry"; exit 1; }
-  setsid ros2 launch robot_base stage1_slam.launch.py motors_enabled:=$ARM require_release:=true $STAGE1_ARGS > $D/stage1.log 2>&1 & echo $! > $D/stage1.pid
-  sleep 45
+  # ONE STEP AT A TIME (4 Dec 2026): the Jetson froze (CPU watchdog reset) six times, mostly within ~2 min of
+  # starting everything together. Each step now waits until the previous one really works (capped, so the whole
+  # start stays inside scout-stack.service's TimeoutStartSec=300).
+  : > $D/stage1.log                                  # both Stage 1 parts append to it (tools grep this file)
+  echo "$(date +%T) step 1/4: base controller, robot model, camera"
+  setsid ros2 launch robot_base stage1_slam.launch.py part:=base motors_enabled:=$ARM require_release:=true $STAGE1_ARGS >> $D/stage1.log 2>&1 & echo $! > $D/stage1.pid
+  sleep 8
+  t=$SECONDS; cam=no
+  while [ $((SECONDS - t)) -lt 60 ]; do
+    python3 /workspace/debug/cam_check.py 4 0.5 >/dev/null 2>&1 && { cam=yes; break; }
+  done
+  [ $cam = yes ] && echo "$(date +%T) camera streaming" \
+    || echo "$(date +%T) WARNING: camera not streaming after 60 s (unplug/replug the L515); starting the rest anyway, safety holds a stop"
+  sleep 3
+  echo "$(date +%T) step 2/4: visual odometry, EKF, map (rtabmap)"
+  setsid ros2 launch robot_base stage1_slam.launch.py part:=slam check_running:=false $STAGE1_ARGS >> $D/stage1.log 2>&1 & echo $! > $D/slam.pid
+  t=$SECONDS                                         # rtabmap ready = its first "rtabmap (N): Rate=..." line
+  until grep -aq 'rtabmap (' $D/stage1.log || [ $((SECONDS - t)) -gt 120 ]; do sleep 2; done
+  grep -aq 'rtabmap (' $D/stage1.log && echo "$(date +%T) map running" \
+    || echo "$(date +%T) map still loading after 120 s (big rtabmap.db?); going on"
+  sleep 3
+  echo "$(date +%T) step 3/4: navigation + safety"
   setsid ros2 launch nav2_scout nav2_scout.launch.py mode:=odom enable_motion:=$ARM require_release:=true > $D/nav2.log 2>&1 & echo $! > $D/nav2.pid
-  if [ "$2" = agent ]; then sleep 30
+  t=$SECONDS
+  until grep -aqE 'Managed nodes are active|gate state' $D/nav2.log || [ $((SECONDS - t)) -gt 40 ]; do sleep 2; done
+  if [ "$2" = agent ]; then sleep 5
+    echo "$(date +%T) step 4/4: agents"
     setsid ros2 launch agent_nodes agent_system.launch.py map_frame:=odom > $D/agent.log 2>&1 & echo $! > $D/agent.pid; fi
   echo up;;
 down)
-  for n in agent nav2 stage1; do [ -f $D/$n.pid ] && { kill -INT -- -$(cat $D/$n.pid) 2>/dev/null; rm $D/$n.pid; sleep 8; }; done
+  for n in agent nav2 slam stage1; do [ -f $D/$n.pid ] && { kill -INT -- -$(cat $D/$n.pid) 2>/dev/null; rm $D/$n.pid; sleep 8; }; done
   # rtabmap writes its whole database on shutdown (can take >10 s on a big map). Ask it nicely (also one started
   # by hand outside the launch) and WAIT up to 30 s: killing it mid-save, or starting a new one, corrupts rtabmap.db.
   pkill -INT -f 'lib/rtabmap_slam/rtabmap' 2>/dev/null

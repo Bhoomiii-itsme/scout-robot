@@ -67,9 +67,13 @@ INFO_TOPIC = '/camera/color/camera_info'
 
 STAGE1_NODES = {'/base_controller', '/robot_state_publisher', '/camera/camera',
                 '/rgbd_odometry', '/ekf_filter_node', '/rtabmap', '/gyro_bias'}
+SLAM_NODES = {'/rgbd_odometry', '/ekf_filter_node', '/rtabmap'}
 
 # start delays (s) -- roughly the script's timeline once the camera is up
 T_CAMERA, T_VO, T_EKF, T_RTABMAP = 2.0, 14.0, 20.0, 26.0
+# part:=base starts only base controller + robot model + camera (+ gyro_bias); part:=slam only VO, EKF and rtabmap,
+# with the delays counted from its own start. stack.sh starts them one after the other and waits until the camera
+# really streams in between: the Jetson froze (CPU watchdog reset, 4 Dec 2026) right as everything started at once.
 
 
 def _arg(context, name):
@@ -93,7 +97,8 @@ def preflight(context):
         except Exception as e:  # noqa: BLE001
             out = []
             acts.append(LogInfo(msg=f'pre-flight: could not list nodes ({e}); continuing'))
-        clash = sorted(STAGE1_NODES.intersection(out))
+        mine = {'all': STAGE1_NODES, 'slam': SLAM_NODES}.get(_arg(context, 'part'), STAGE1_NODES - SLAM_NODES)
+        clash = sorted(mine.intersection(out))
         if clash:
             acts += [LogInfo(msg='ERROR: Stage-1 nodes are already running: ' + ', '.join(clash) +
                                  '\n       Stop them first:  pkill -INT -f "ros2 launch|ros2 run" ; sleep 5'
@@ -111,6 +116,11 @@ def launch_setup(context):
     if handheld:
         use_ekf = True          # keep the VO branch below; the EKF itself is skipped
     use_rtabmap = _true(context, 'use_rtabmap')
+    part = _arg(context, 'part')
+    if part not in ('all', 'base', 'slam'):
+        raise RuntimeError(f'part:={part}: use all, base or slam')
+    base, slam = part in ('all', 'base'), part in ('all', 'slam')
+    t0 = T_VO if part == 'slam' else 0.0      # slam alone: VO at once, EKF / rtabmap 6 / 12 s later
     motors_enabled = _true(context, 'motors_enabled')
     cam_fps = _arg(context, 'cam_fps')
     depth_fps = _arg(context, 'depth_fps')
@@ -124,9 +134,11 @@ def launch_setup(context):
     with open(os.path.join(pkg, 'urdf', 'scout_robot.urdf')) as f:
         robot_description = f.read()
 
-    acts = [LogInfo(msg=f'Stage 1 SLAM  ekf={use_ekf} rtabmap={use_rtabmap}  color {cam_res}@{cam_fps}  '
+    acts = [LogInfo(msg=f'Stage 1 ({part})  ekf={use_ekf} rtabmap={use_rtabmap}  color {cam_res}@{cam_fps}  '
                         f'depth {depth_res}@{depth_fps}  MOTORS {("ARMED (operator release)" if _true(context, "require_release") else "ENABLED") if motors_enabled else "LOCKED"}')]
 
+    if not base:
+        return acts + slam_nodes(context, cfg, use_ekf, handheld, use_rtabmap, vo_gpu, rtabmap_gpu, t0)
     # 1. base controller -- script: ros2 run robot_base base_controller -p serial_port:=...
     acts.append(Node(
         package='robot_base', executable='base_controller', name='base_controller', output='screen',
@@ -162,9 +174,20 @@ def launch_setup(context):
                                                            # often streams colour but no depth until reset
         }.items())]))
 
+    if use_ekf and not handheld and _true(context, 'gyro_bias'):
+        # 4b. gyro bias remover: /camera/imu -> /camera/imu_unbiased (the EKF's yaw-rate input)
+        acts.append(TimerAction(period=T_CAMERA, actions=[Node(
+            package='robot_base', executable='gyro_bias', name='gyro_bias', output='screen')]))
+    if slam:
+        acts += slam_nodes(context, cfg, use_ekf, handheld, use_rtabmap, vo_gpu, rtabmap_gpu, t0)
+    return acts
+
+
+def slam_nodes(context, cfg, use_ekf, handheld, use_rtabmap, vo_gpu, rtabmap_gpu, t0):
+    acts = []
     if use_ekf:
         # 4. visual odometry -- script: frame_id base_link, publish_tf false, approx_sync, queue 10
-        acts.append(TimerAction(period=T_VO, actions=[Node(
+        acts.append(TimerAction(period=T_VO - t0, actions=[Node(
             package='rtabmap_odom', executable='rgbd_odometry', name='rgbd_odometry',
             output='log',   # one INFO line per frame: to ~/.ros/log, not the screen (costs ~1 Hz of VO)
             parameters=[{
@@ -181,14 +204,9 @@ def launch_setup(context):
                         ('rgb/camera_info', INFO_TOPIC),
                         ('odom', '/odometry/filtered' if handheld else '/vo')])]))
 
-    if use_ekf and not handheld and _true(context, 'gyro_bias'):
-        # 4b. gyro bias remover: /camera/imu -> /camera/imu_unbiased (the EKF's yaw-rate input)
-        acts.append(TimerAction(period=T_CAMERA, actions=[Node(
-            package='robot_base', executable='gyro_bias', name='gyro_bias', output='screen')]))
-
     if use_ekf and not handheld:
         # 5. EKF -- script: ekf_node --params-file ekf.yaml -r odometry/filtered:=/odometry/filtered
-        acts.append(TimerAction(period=T_EKF, actions=[Node(
+        acts.append(TimerAction(period=T_EKF - t0, actions=[Node(
             package='robot_localization', executable='ekf_node', name='ekf_filter_node', output='screen',
             parameters=[os.path.join(cfg, 'ekf.yaml'),
                         *([] if _true(context, 'gyro_bias') else [{'imu0': '/camera/imu'}])],
@@ -196,7 +214,7 @@ def launch_setup(context):
 
     if use_rtabmap:
         # 6. rtabmap -- script parameters; odometry comes from TF (odom_frame_id), not a topic
-        acts.append(TimerAction(period=T_RTABMAP, actions=[Node(
+        acts.append(TimerAction(period=T_RTABMAP - t0, actions=[Node(
             package='rtabmap_slam', executable='rtabmap', name='rtabmap', output='screen',
             arguments=['-d'] if _true(context, 'delete_db') else [],
             parameters=[{
@@ -245,6 +263,8 @@ def launch_setup(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('use_ekf', default_value='true'),
+        DeclareLaunchArgument('part', default_value='all',
+                              description='all | base (base controller, robot model, camera) | slam (VO, EKF, rtabmap)'),
         DeclareLaunchArgument('use_rtabmap', default_value='true'),
         DeclareLaunchArgument('delete_db', default_value='true'),
         DeclareLaunchArgument('serial_port', default_value='/dev/ttyTHS0'),

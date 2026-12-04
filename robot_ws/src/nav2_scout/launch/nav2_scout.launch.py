@@ -115,6 +115,7 @@ def _launch_setup(context, *args, **kwargs):
             parameters=[{
                 "depth_topic": LaunchConfiguration("depth_topic").perform(context),
                 "camera_info_topic": LaunchConfiguration("depth_info_topic").perform(context),
+                "floor_check": LaunchConfiguration("floor_check").perform(context).lower() in ("true", "1"),
             }],
         ),
         # Depth image -> 2D scan for the costmaps. One thin horizontal band of the L515 depth
@@ -185,6 +186,10 @@ def generate_launch_description():
                               description="x-forward frame at the colour sensor (depth is aligned to colour)"),
         DeclareLaunchArgument("use_safety_monitor", default_value="true",
                               description="floor-drop / blind-camera / localisation / battery stop"),
+        # OFF since 4 Dec 2026 (operator's request): no stop for floor drops / stair or table edges. The blind-camera,
+        # localisation and battery stops stay. floor_check:=true brings the floor check back.
+        DeclareLaunchArgument("floor_check", default_value="false",
+                              description="true = stop at floor drops (stairs, table edges) seen in the depth image"),
         DeclareLaunchArgument("enable_motion", default_value="false",
                               description="SAFETY: false = cmd_vel_gate forwards nothing to /cmd_vel"),
         DeclareLaunchArgument("require_release", default_value="true",
