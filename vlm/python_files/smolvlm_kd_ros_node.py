@@ -3,11 +3,13 @@
 
 Event-triggered, not back to back:
   * YOLOv8s checks the newest frame every --detect_period seconds (~50 ms on the GPU).
-  * A caption runs when YOLO sees an object class (conf >= --trigger_conf; seen once is enough,
-    --confirm N asks for N checks in a row) that was not seen in the last
-    --forget seconds, or when something asks on /vlm/trigger. A standing robot looking at the
-    same things therefore stays quiet. --interval > 0 adds a slow timer caption (default off).
-    Never closer than --min_gap.
+  * A caption runs when YOLO sees an object (conf >= --trigger_conf; seen once is enough) that
+    Scout's MEMORY does not have at that place: the box's depth + bearing + TF give its map position,
+    and object_memory's list (/memory/objects) is checked for the same class within --known_radius m.
+    Known object at a known place -> no caption. When the position cannot be worked out (no depth,
+    no TF) the old rule is used: a class unseen for --forget seconds counts as new.
+    Also on request (/vlm/trigger). --interval > 0 adds a slow timer caption (default off).
+    Never closer than --min_gap. The new object's own box is the one captioned.
   * The models load BEFORE any subscription, so the node can (and should) start before
     Stage 1 / Nav2 and reserve its GPU memory first.
 
@@ -26,7 +28,7 @@ import transformers.generation.utils as _gu
 _fsdp.is_fsdp_managed_module = lambda module: False
 _gu.is_fsdp_managed_module = lambda module: False
 
-import argparse, os, threading, time
+import argparse, json, math, os, threading, time
 import numpy as np
 import torch
 import torchvision
@@ -43,6 +45,11 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image as ImageMsg
 from std_msgs.msg import Empty, String
+from sensor_msgs.msg import CameraInfo
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformListener
+LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 MODELS_DIR = "/workspace/vlm/models"
 YOLO_WEIGHTS = os.path.join(MODELS_DIR, "yolov8s.pt")
@@ -137,9 +144,44 @@ class KdVlmNode(Node):
                                  self.on_depth, qos_profile_sensor_data)
         self.create_subscription(Empty, "/vlm/trigger", lambda _m: self.asked.set(), 10)
         self.seen = {}           # class name -> last time seen (monotonic)
+        self.memory = []         # object_memory's list: [{label, frame, x, y, ...}]
+        self.K = None            # (fx, cx) of the colour camera
+        self.tf = Buffer()
+        TransformListener(self.tf, self)
+        self.create_subscription(String, "/memory/objects", self.on_memory, LATCHED)
+        self.create_subscription(CameraInfo, "/camera/color/camera_info", self.on_info, qos_profile_sensor_data)
         self.streak = {}         # class name -> detections in a row
         self.worker = threading.Thread(target=self.loop, daemon=True)
         self.worker.start()
+
+    def on_memory(self, msg):
+        try:
+            self.memory = json.loads(msg.data)
+        except ValueError:
+            pass
+
+    def on_info(self, msg):
+        if msg.k[0] > 0:
+            self.K = (msg.k[0], msg.k[2])
+
+    def place(self, x1, x2, dist):
+        """Map position of a box centre at distance dist, or None."""
+        if dist is None or self.K is None:
+            return None
+        fx, cx = self.K
+        u = 0.5 * (x1 + x2)
+        lx, ly = dist, -(u - cx) * dist / fx
+        try:
+            t = self.tf.lookup_transform(self.a.memory_frame, "camera_link", Time())
+        except Exception:
+            return None
+        q, tr = t.transform.rotation, t.transform.translation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return tr.x + math.cos(yaw) * lx - math.sin(yaw) * ly, tr.y + math.sin(yaw) * lx + math.cos(yaw) * ly
+
+    def known(self, label, xy):
+        return any(o.get("label") == label.lower() and o.get("frame") == self.a.memory_frame
+                   and math.hypot(o["x"] - xy[0], o["y"] - xy[1]) <= self.a.known_radius for o in self.memory)
 
     def on_rgb(self, msg):
         with self.lock:
@@ -163,11 +205,12 @@ class KdVlmNode(Node):
                 r = self.yolo.predict(img, conf=CONF, imgsz=IMGSZ, device=0, half=True, verbose=False)[0]
                 yolo_ms = 1000 * (time.perf_counter() - t0)
                 now = time.monotonic()
-                names = []
+                names, dets = [], []          # dets: (label, index) above trigger_conf
                 if r.boxes is not None:
-                    for c, cf in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist()):
+                    for k, (c, cf) in enumerate(zip(r.boxes.cls.tolist(), r.boxes.conf.tolist())):
                         if cf >= a.trigger_conf:
                             names.append(r.names[int(c)])
+                            dets.append((r.names[int(c)], k))
                 present = set(names)
                 for n in list(self.streak):
                     if n not in present:
@@ -175,7 +218,24 @@ class KdVlmNode(Node):
                 for n in present:
                     self.streak[n] = self.streak.get(n, 0) + 1
                 confirmed = {n for n in present if self.streak[n] >= a.confirm}
-                new = sorted({n for n in confirmed if now - self.seen.get(n, -1e9) > a.forget})
+                # memory check: a detection is new unless memory has the same class at that place
+                new_idx, newset = [], set()
+                dm = None
+                if dets and depth is not None and (depth.height, depth.width) == (rgb.height, rgb.width):
+                    dm = to_metres(depth)
+                xyxy_all = r.boxes.xyxy.cpu().numpy() if dets else None
+                for lab, k in dets:
+                    if lab not in confirmed:
+                        continue
+                    bx1, by1, bx2, by2 = [int(v) for v in xyxy_all[k]]
+                    xy = self.place(bx1, bx2, box_distance(dm, bx1, by1, bx2, by2))
+                    if xy is not None:
+                        is_new = not self.known(lab, xy)
+                    else:
+                        is_new = now - self.seen.get(lab, -1e9) > a.forget     # cannot place it: time rule
+                    if is_new:
+                        new_idx.append(k); newset.add(lab)
+                new = sorted(newset)
                 for n in confirmed:
                     self.seen[n] = now
                 why = None
@@ -192,7 +252,8 @@ class KdVlmNode(Node):
                 crop, label, dist = img, "full image (no detections)", None
                 if r.boxes is not None and len(r.boxes):
                     xyxy = r.boxes.xyxy.cpu().numpy()
-                    i = int(((xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])).argmax())
+                    area = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
+                    i = int(max(new_idx, key=lambda k: area[k])) if (why.startswith("new") and new_idx) else int(area.argmax())
                     x1, y1, x2, y2 = [int(v) for v in xyxy[i]]
                     crop = img.crop((x1, y1, x2, y2))
                     label = f"{r.names[int(r.boxes.cls[i])]} box ({x1},{y1},{x2},{y2})"
@@ -218,6 +279,9 @@ class KdVlmNode(Node):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--interval", type=float, default=0.0, help="timer caption every N s (default 0 = off)")
+    ap.add_argument("--known_radius", type=float, default=0.75,
+                    help="same class in memory within N m = already known, no caption (default 0.75)")
+    ap.add_argument("--memory_frame", default="map", help="frame of object_memory's positions (default map)")
     ap.add_argument("--confirm", type=int, default=1, help="checks in a row before a class counts (default 1 = seen once is enough)")
     ap.add_argument("--detect_period", type=float, default=1.0, help="YOLO check every N s (default 1)")
     ap.add_argument("--min_gap", type=float, default=3.0, help="never caption closer than N s (default 3)")

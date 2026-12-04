@@ -419,7 +419,8 @@ class WebConsole(Node):
             objs = json.loads(msg.data)
         except ValueError:
             return
-        objs = sorted(objs, key=lambda o: -o.get('last_seen', 0))[:60]
+        self.hub.set('memory_total', len(objs), '/memory/objects')
+        objs = sorted(objs, key=lambda o: -o.get('last_seen', 0))[:5]   # the site shows the latest 5; all are kept
         self.hub.set('memory', [{k: o.get(k) for k in ('label', 'x', 'y', 'frame', 'count', 'last_seen', 'caption')}
                                 for o in objs], '/memory/objects')
 

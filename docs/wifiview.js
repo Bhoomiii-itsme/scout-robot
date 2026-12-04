@@ -72,6 +72,7 @@ WV.render = function () {
   }).join('');
   const sc = s.scene;
   const mem = s.memory;
+  if (s.memory_total !== undefined) $('wMemTitle').textContent = `Memory: latest ${Math.min(5, s.memory_total)} of ${s.memory_total} object${s.memory_total === 1 ? '' : 's'} Scout has seen`;
   if (mem) $('wMemory').innerHTML = mem.length ? mem.map((o) => `<li title="${esc(o.caption || '')}"><b>${esc(o.label)}</b> at x ${Number(o.x).toFixed(1)}, y ${Number(o.y).toFixed(1)} m <span class="muted">(${esc(o.frame)}, seen ${o.count}×, ${new Date(o.last_seen * 1000).toLocaleTimeString()})</span></li>`).join('') : '<li class="muted">nothing remembered yet</li>';
   $('wObjects').innerHTML = sc && sc.objects ? sc.objects.map((o) => `<span class="obj" title="${esc(o.desc)}"><b>${esc(o.label)}</b>${o.dist ? ' ' + o.dist.toFixed(1) + ' m' : ''}</span>`).join('') : '';
 

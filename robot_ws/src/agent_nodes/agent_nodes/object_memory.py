@@ -59,7 +59,7 @@ class ObjectMemoryNode(Node):
         p("fallback_frame", "odom")
         p("camera_frame", "camera_link")
         p("merge_radius_m", 0.75)
-        p("max_objects", 5)             # keep only the latest N objects (oldest dropped)
+        p("max_objects", 5000)          # everything is kept until "Clear memory" (safety cap only)
         self.g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.objects: List[Dict[str, Any]] = self.load()
         self.K: Optional[Tuple[float, float]] = None   # (fx, cx)

@@ -95,7 +95,7 @@ body.viewonly .grid { grid-template-areas: "map depth" "map status"; grid-templa
 /* ---------- map */
 .mapwrap { position: relative; height: min(68vh, 640px); min-height: 320px; border-radius: 10px; overflow: hidden;
   background: #C4BA98; border: 1px solid var(--line); touch-action: none; }
-#map { width: 100%; height: 100%; display: block; cursor: grab; }
+#map, .mapwrap canvas { width: 100%; height: 100%; display: block; cursor: grab; }
 #map:active { cursor: grabbing; }
 .maphover { position: absolute; right: 8px; bottom: 8px; font-size: .75rem; color: var(--olive-dk);
   background: rgba(255, 253, 247, .85); padding: 2px 7px; border-radius: 6px; }
